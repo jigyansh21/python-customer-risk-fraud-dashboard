@@ -24,6 +24,7 @@ from data_utils import (
     NUMERIC_FEATURES,
     REQUIRED_COLUMNS,
     TARGET_COLUMN,
+    build_data_quality_audit,
     clean_credit_data,
 )
 from sql_analytics import run_analytics_queries
@@ -77,9 +78,13 @@ def format_usd_compact(amount: float) -> str:
 
 
 @st.cache_data(show_spinner=False)
+def load_raw_sample_data() -> pd.DataFrame:
+    return pd.read_csv(DATA_PATH)
+
+
+@st.cache_data(show_spinner=False)
 def load_sample_data() -> pd.DataFrame:
-    raw = pd.read_csv(DATA_PATH)
-    return clean_credit_data(raw)
+    return clean_credit_data(load_raw_sample_data())
 
 
 @st.cache_resource(show_spinner=False)
@@ -94,23 +99,31 @@ def load_metrics() -> Dict[str, Dict[str, object]]:
     return {}
 
 
-def prepare_dataset(uploaded_file) -> pd.DataFrame:
+def prepare_dataset_with_audit(uploaded_file) -> tuple[pd.DataFrame, pd.DataFrame]:
     if uploaded_file is None:
         st.sidebar.info("Using Kaggle Credit Risk Dataset (`laotse/credit-risk-dataset`).")
-        return load_sample_data()
+        raw_df = load_raw_sample_data()
+        return load_sample_data(), build_data_quality_audit(raw_df)
     try:
-        df = pd.read_csv(uploaded_file)
-        missing = [col for col in REQUIRED_COLUMNS if col not in df.columns]
+        raw_df = pd.read_csv(uploaded_file)
+        missing = [col for col in REQUIRED_COLUMNS if col not in raw_df.columns]
         if missing:
             st.warning(
                 "Uploaded file is missing required loan schema columns. "
                 f"Falling back to bundled Kaggle dataset. Missing: {', '.join(missing)}"
             )
-            return load_sample_data()
-        return clean_credit_data(df)
+            fallback_raw = load_raw_sample_data()
+            return load_sample_data(), build_data_quality_audit(fallback_raw)
+        return clean_credit_data(raw_df), build_data_quality_audit(raw_df)
     except Exception as exc:  # pragma: no cover - user input validation
         st.error(f"Unable to read uploaded file: {exc}")
-        return load_sample_data()
+        fallback_raw = load_raw_sample_data()
+        return load_sample_data(), build_data_quality_audit(fallback_raw)
+
+
+def prepare_dataset(uploaded_file) -> pd.DataFrame:
+    cleaned_df, _ = prepare_dataset_with_audit(uploaded_file)
+    return cleaned_df
 
 
 def apply_sidebar_filters(df: pd.DataFrame) -> pd.DataFrame:
@@ -308,7 +321,7 @@ def render_sql_analytics_tab(df: pd.DataFrame):
             "total_loans",
             "avg_interest_rate",
             "total_exposure_millions",
-            "prior_default_pct",
+            "historical_default_on_file_pct",
         ],
         title="Default Rate (%) Across Income Brackets & Home Ownership",
         labels={
@@ -319,6 +332,16 @@ def render_sql_analytics_tab(df: pd.DataFrame):
     )
     cohort_fig.update_traces(texttemplate="%{text:.1f}%", textposition="outside")
     st.plotly_chart(cohort_fig, use_container_width=True)
+    if not cohort_df.empty:
+        top_cohort = cohort_df.sort_values("default_rate_pct", ascending=False).iloc[0]
+        top_exp_cohort = cohort_df.sort_values("total_exposure_millions", ascending=False).iloc[0]
+        st.info(
+            f"**Business Insight:** `{top_cohort['person_home_ownership']} · {top_cohort['income_bracket']}` "
+            f"exhibits the highest default rate at **{top_cohort['default_rate_pct']:.2f}%** (`n={int(top_cohort['total_loans']):,}`), "
+            f"while `{top_exp_cohort['person_home_ownership']} · {top_exp_cohort['income_bracket']}` carries the largest exposure "
+            f"at **${top_exp_cohort['total_exposure_millions']:.2f}M** (`n={int(top_exp_cohort['total_loans']):,}`, **{top_exp_cohort['default_rate_pct']:.2f}%** default).\n\n"
+            "**Recommendation:** Enforce stricter debt-to-income caps and co-signer/income verification for low-income renter segments."
+        )
     with st.expander("View SQL Query — Income & Home Ownership Cohort Analysis"):
         st.code(cohort_res["sql"], language="sql")
 
@@ -357,6 +380,25 @@ def render_sql_analytics_tab(df: pd.DataFrame):
     grade_fig.update_yaxes(title_text="Default Exposure ($M)", secondary_y=False)
     grade_fig.update_yaxes(title_text="Default Rate Step (pp)", secondary_y=True)
     st.plotly_chart(grade_fig, use_container_width=True)
+    if not grade_df.empty:
+        valid_steps = grade_df.dropna(subset=["grade_step_default_rate_pp"])
+        if not valid_steps.empty:
+            cliff = valid_steps.sort_values("grade_step_default_rate_pp", ascending=False).iloc[0]
+            cliff_text = (
+                f"The steepest risk inflection occurs at **Grade {cliff['loan_grade']}** "
+                f"(**+{cliff['grade_step_default_rate_pp']:.2f} pp** step jump to **{cliff['default_rate_pct']:.2f}%** default rate, "
+                f"`n={int(cliff['total_loans']):,}`)"
+            )
+        else:
+            top_g = grade_df.sort_values("default_rate_pct", ascending=False).iloc[0]
+            cliff_text = (
+                f"**Grade {top_g['loan_grade']}** records a **{top_g['default_rate_pct']:.2f}%** default rate "
+                f"(`n={int(top_g['total_loans']):,}`)"
+            )
+        st.info(
+            f"**Business Insight:** {cliff_text}, representing **${grade_df.sort_values('default_exposure_millions', ascending=False).iloc[0]['default_exposure_millions']:.2f}M** peak defaulted principal.\n\n"
+            "**Recommendation:** Trigger automated underwriting escalation and risk-based repricing starting at Grade D and above."
+        )
     with st.expander("View SQL Query — Loan Grade Risk Progression"):
         st.code(grade_res["sql"], language="sql")
 
@@ -393,6 +435,14 @@ def render_sql_analytics_tab(df: pd.DataFrame):
             },
         )
         st.plotly_chart(top_fig, use_container_width=True)
+        total_def_n = int((df[TARGET_COLUMN] == 1).sum())
+        max_amnt = top_df["loan_amnt"].max()
+        avg_dti_top = top_df["loan_to_income_pct"].mean()
+        st.info(
+            f"**Business Insight:** Among all defaulted accounts (`n={total_def_n:,}`, **{df[TARGET_COLUMN].mean() * 100:.2f}%** cohort default rate), "
+            f"the top 15 defaulted loans reach **${max_amnt:,.0f}** principal with an average loan-to-income ratio of **{avg_dti_top:.1f}%**.\n\n"
+            "**Recommendation:** Mandate secondary credit-committee sign-off whenever requested principal exceeds **$25,000** and DTI exceeds **30%**."
+        )
     else:
         st.info("No defaulted loans found in the current filter selection.")
     with st.expander("View SQL Query — Top 15 Defaulted Loans"):
@@ -434,12 +484,174 @@ def render_sql_analytics_tab(df: pd.DataFrame):
     intent_fig.update_yaxes(title_text="Default Rate (%)", secondary_y=False)
     intent_fig.update_yaxes(title_text="Avg Loan Amount ($)", secondary_y=True)
     st.plotly_chart(intent_fig, use_container_width=True)
+    if not intent_df.empty:
+        hi_int = intent_df.iloc[0]
+        lo_int = intent_df.iloc[-1]
+        st.info(
+            f"**Business Insight:** `{hi_int['loan_intent']}` (`n={int(hi_int['total_loans']):,}`) posts the highest default rate at "
+            f"**{hi_int['default_rate_pct']:.2f}%** (`{hi_int['avg_loan_to_income_pct']:.1f}%` avg DTI), vs `{lo_int['loan_intent']}` "
+            f"(`n={int(lo_int['total_loans']):,}`) at **{lo_int['default_rate_pct']:.2f}%**.\n\n"
+            "**Recommendation:** Differentiate pricing margins and affordability buffers by loan purpose rather than applying flat underwriting cutoffs."
+        )
     with st.expander("View SQL Query — Loan Intent Breakdown"):
         st.code(intent_res["sql"], language="sql")
 
+    # 5. Default Rate & Exposure Concentration by Loan Intent
+    st.markdown("### 5. Default Rate & Exposure Concentration by Loan Intent")
+    intent_exp_res = sql_results["intent_exposure_summary"]
+    intent_exp_df = intent_exp_res["data"]
+    st.dataframe(intent_exp_df, use_container_width=True, hide_index=True)
 
-def render_eda_tab(df: pd.DataFrame):
+    intent_exp_fig = px.bar(
+        intent_exp_df,
+        x="loan_intent",
+        y="default_exposure_millions",
+        color="default_rate_pct",
+        color_continuous_scale="OrRd",
+        text=intent_exp_df["default_exposure_share_pct"].map(lambda v: f"{v:.1f}% share"),
+        hover_data=["n_loans", "default_cases", "total_exposure_millions", "avg_default_loan_amnt"],
+        title="Defaulted Principal ($M) & Portfolio Loss Share (%) by Loan Intent",
+        labels={
+            "loan_intent": "Loan Intent",
+            "default_exposure_millions": "Defaulted Principal ($M)",
+            "default_rate_pct": "Default Rate (%)",
+        },
+    )
+    intent_exp_fig.update_traces(textposition="outside")
+    st.plotly_chart(intent_exp_fig, use_container_width=True)
+    if not intent_exp_df.empty:
+        lead = intent_exp_df.iloc[0]
+        st.info(
+            f"**Business Insight:** `{lead['loan_intent']}` (`n={int(lead['n_loans']):,}`, **{lead['default_rate_pct']:.2f}%** default rate) "
+            f"drives **${lead['default_exposure_millions']:.2f}M** (**{lead['default_exposure_share_pct']:.2f}%** of all defaulted principal).\n\n"
+            "**Recommendation:** Prioritize early-warning repayment nudges and hardship restructuring workflows for top loss-share intents."
+        )
+    with st.expander("View SQL Query — Default Rate & Exposure by Loan Intent"):
+        st.code(intent_exp_res["sql"], language="sql")
+
+    # 6. Income Bracket Default Analysis
+    st.markdown("### 6. Income Bracket Default Analysis (Sample Size `n` & Default %)")
+    inc_res = sql_results["income_bracket_analysis"]
+    inc_df = inc_res["data"]
+    st.dataframe(inc_df, use_container_width=True, hide_index=True)
+
+    inc_fig = make_subplots(specs=[[{"secondary_y": True}]])
+    inc_fig.add_trace(
+        go.Bar(
+            x=inc_df["income_bracket"],
+            y=inc_df["default_rate_pct"],
+            name="Default Rate (%)",
+            marker_color="#2980b9",
+            text=inc_df.apply(lambda r: f"{r['default_rate_pct']:.1f}% (n={int(r['n_loans']):,})", axis=1),
+            textposition="outside",
+        ),
+        secondary_y=False,
+    )
+    inc_fig.add_trace(
+        go.Scatter(
+            x=inc_df["income_bracket"],
+            y=inc_df["default_exposure_millions"],
+            name="Defaulted Principal ($M)",
+            mode="lines+markers",
+            line=dict(color="#c0392b", width=3),
+            marker=dict(size=9),
+        ),
+        secondary_y=True,
+    )
+    inc_fig.update_layout(
+        title="Default Rate (%) & Defaulted Principal ($M) by Annual Income Bracket",
+        hovermode="x unified",
+        legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1),
+    )
+    inc_fig.update_yaxes(title_text="Default Rate (%)", secondary_y=False)
+    inc_fig.update_yaxes(title_text="Defaulted Principal ($M)", secondary_y=True)
+    st.plotly_chart(inc_fig, use_container_width=True)
+    if not inc_df.empty:
+        hi_risk_inc = inc_df.sort_values("default_rate_pct", ascending=False).iloc[0]
+        hi_loss_inc = inc_df.sort_values("default_exposure_millions", ascending=False).iloc[0]
+        st.info(
+            f"**Business Insight:** Applicants in `{hi_risk_inc['income_bracket']}` (`n={int(hi_risk_inc['n_loans']):,}`) carry the highest default rate "
+            f"(**{hi_risk_inc['default_rate_pct']:.2f}%**, avg DTI **{hi_risk_inc['avg_dti_pct']:.1f}%**), whereas `{hi_loss_inc['income_bracket']}` "
+            f"(`n={int(hi_loss_inc['n_loans']):,}`, **{hi_loss_inc['default_rate_pct']:.2f}%** default) drives **${hi_loss_inc['default_exposure_millions']:.2f}M** in losses.\n\n"
+            "**Recommendation:** Pair strict DTI limits in `<35k` tiers with targeted credit-scoring overlays on high-volume `35k-75k` applications."
+        )
+    with st.expander("View SQL Query — Income Bracket Default Analysis"):
+        st.code(inc_res["sql"], language="sql")
+
+    # 7. Default Contribution % by Loan Grade
+    st.markdown("### 7. Default Contribution % by Loan Grade (`SUM()` Window Share)")
+    contrib_res = sql_results["grade_default_contribution"]
+    contrib_df = contrib_res["data"]
+    st.dataframe(contrib_df, use_container_width=True, hide_index=True)
+
+    contrib_fig = px.bar(
+        contrib_df,
+        x="loan_grade",
+        y=["share_of_total_defaults_pct", "share_of_default_principal_pct"],
+        barmode="group",
+        title="Share of Total Defaults (%) vs Share of Defaulted Principal (%) by Grade",
+        labels={
+            "loan_grade": "Loan Grade",
+            "value": "Share of Portfolio Losses (%)",
+            "variable": "Contribution Metric",
+        },
+    )
+    st.plotly_chart(contrib_fig, use_container_width=True)
+    if not contrib_df.empty:
+        top_c = contrib_df.sort_values("share_of_default_principal_pct", ascending=False).iloc[0]
+        st.info(
+            f"**Business Insight:** **Grade {top_c['loan_grade']}** (`n={int(top_c['n_loans']):,}`, **{top_c['default_rate_pct']:.2f}%** default rate) "
+            f"accounts for **{top_c['share_of_total_defaults_pct']:.2f}%** of all defaults and **{top_c['share_of_default_principal_pct']:.2f}%** "
+            f"(**${top_c['default_exposure_millions']:.2f}M**) of defaulted principal.\n\n"
+            "**Recommendation:** Focus collection capacity and pre-delinquency outreach on the top principal-contributing grades rather than low-volume tail grades alone."
+        )
+    with st.expander("View SQL Query — Default Contribution % by Loan Grade"):
+        st.code(contrib_res["sql"], language="sql")
+
+    # 8. Top 10 High-Exposure Loan Categories (Intent x Grade)
+    st.markdown("### 8. Top 10 High-Exposure Loan Categories (`Intent × Grade`)")
+    cat_res = sql_results["top_high_exposure_categories"]
+    cat_df = cat_res["data"]
+    st.dataframe(cat_df, use_container_width=True, hide_index=True)
+
+    if not cat_df.empty:
+        cat_fig = px.bar(
+            cat_df.sort_values("default_exposure_millions"),
+            x="default_exposure_millions",
+            y="loan_category",
+            color="loan_grade",
+            color_discrete_map=GRADE_COLORS,
+            orientation="h",
+            text=cat_df.sort_values("default_exposure_millions").apply(
+                lambda r: f"${r['default_exposure_millions']:.2f}M ({r['default_rate_pct']:.1f}%, n={int(r['n_loans']):,})",
+                axis=1,
+            ),
+            hover_data=["default_cases", "total_exposure_millions", "exposure_rank"],
+            title="Top 10 Intent × Grade Segments by Defaulted Principal ($M)",
+            labels={
+                "default_exposure_millions": "Defaulted Principal ($M)",
+                "loan_category": "Loan Category (Intent · Grade)",
+            },
+        )
+        cat_fig.update_traces(textposition="outside")
+        st.plotly_chart(cat_fig, use_container_width=True)
+        top_cat = cat_df.iloc[0]
+        st.info(
+            f"**Business Insight:** `{top_cat['loan_category']}` (`n={int(top_cat['n_loans']):,}`) ranks #1 in defaulted principal at "
+            f"**${top_cat['default_exposure_millions']:.2f}M** with an **{top_cat['default_rate_pct']:.2f}%** default rate.\n\n"
+            "**Recommendation:** Apply tighter underwriting caps on high-loss `Grade D` intents while auditing pricing adequacy on high-volume `Grade B` segments."
+        )
+    with st.expander("View SQL Query — Top 10 High-Exposure Loan Categories"):
+        st.code(cat_res["sql"], language="sql")
+
+
+def render_eda_tab(df: pd.DataFrame, audit_df: pd.DataFrame | None = None):
     st.subheader("Exploratory Data Analysis")
+    if audit_df is not None and not audit_df.empty:
+        st.markdown("### Before vs. After Data Cleaning Audit")
+        st.dataframe(audit_df, use_container_width=True, hide_index=True)
+        st.markdown("---")
+
     if df.empty:
         st.warning("No records match the current sidebar filters. Adjust filters to inspect EDA.")
         return
@@ -726,12 +938,12 @@ def render_fraud_simulator_tab(df: pd.DataFrame, model_bundle, metrics):
         predicted_default_prob=np.round(default_probs, 4),
     )
 
-    st.markdown("### Business Impact & Threshold Simulator")
-    st.caption(
-        "Simulate the financial trade-off between credit losses prevented and manual underwriting "
-        "review costs across operating probability thresholds "
-        "(`Prevented Loss = TP Loan Principal × Recovery Rate`; "
-        "`Net Savings = Prevented Loss − Total Review Cost`)."
+    st.markdown("### Business Impact & Threshold Simulator (Illustrative Scenario-Based Savings)")
+    st.info(
+        "**Illustrative Scenario-Based Savings Disclaimer:** Dollar figures below represent "
+        "illustrative scenario-based projections—not actual realized P&L. They assume (1) linear "
+        "loss recovery (`TP Loan Principal × Recovery Rate`), (2) a fixed manual review cost per "
+        "flagged loan, and (3) a static historical applicant distribution without macroeconomic drift."
     )
 
     sim_col1, sim_col2, sim_col3 = st.columns([2, 1, 1])
@@ -776,7 +988,7 @@ def render_fraud_simulator_tab(df: pd.DataFrame, model_bundle, metrics):
         delta_color="off",
     )
     kpi_cols[2].metric(
-        "Credit Loss Prevented",
+        "Illustrative Loss Prevented",
         format_usd_compact(current_impact["prevented_loss"]),
     )
     kpi_cols[3].metric(
@@ -784,7 +996,7 @@ def render_fraud_simulator_tab(df: pd.DataFrame, model_bundle, metrics):
         format_usd_compact(current_impact["total_review_cost"]),
     )
     kpi_cols[4].metric(
-        "Net Financial Savings",
+        "Illustrative Scenario-Based Savings",
         format_usd_compact(current_impact["net_savings"]),
     )
 
@@ -804,7 +1016,7 @@ def render_fraud_simulator_tab(df: pd.DataFrame, model_bundle, metrics):
             x=curve_df["threshold"],
             y=curve_df["net_savings"],
             mode="lines+markers",
-            name="Net Financial Savings ($)",
+            name="Illustrative Scenario-Based Savings ($)",
             line=dict(color="#27ae60", width=3),
             customdata=np.stack(
                 [
@@ -817,10 +1029,10 @@ def render_fraud_simulator_tab(df: pd.DataFrame, model_bundle, metrics):
             ),
             hovertemplate=(
                 "Threshold: %{x:.2f}<br>"
-                "Net Savings: $%{y:,.0f}<br>"
+                "Illustrative Scenario-Based Savings: $%{y:,.0f}<br>"
                 "Defaults Caught (TP): %{customdata[0]:,}<br>"
                 "False Alarms (FP): %{customdata[1]:,}<br>"
-                "Loss Prevented: $%{customdata[2]:,.0f}<br>"
+                "Illustrative Loss Prevented: $%{customdata[2]:,.0f}<br>"
                 "Review Cost: $%{customdata[3]:,.0f}<extra></extra>"
             ),
         )
@@ -840,9 +1052,9 @@ def render_fraud_simulator_tab(df: pd.DataFrame, model_bundle, metrics):
         annotation_position="bottom right",
     )
     savings_fig.update_layout(
-        title="Net Financial Savings ($) Across Operating Thresholds",
+        title="Illustrative Scenario-Based Savings ($) Across Operating Thresholds",
         xaxis_title="Default Probability Threshold",
-        yaxis_title="Net Financial Savings ($)",
+        yaxis_title="Illustrative Scenario-Based Savings ($)",
         hovermode="x unified",
     )
     st.plotly_chart(savings_fig, use_container_width=True)
@@ -888,7 +1100,11 @@ def render_fraud_simulator_tab(df: pd.DataFrame, model_bundle, metrics):
 
 
 def render_simulation_tab(df: pd.DataFrame, model_bundle):
-    st.subheader("Real-Time Loan Underwriting Simulation")
+    st.subheader("Interactive Risk Simulation")
+    st.caption(
+        "Samples and perturbs borrower profiles from the static Kaggle dataset to stress-test "
+        "model default probability scoring interactively."
+    )
     best_model_name = model_bundle["best_risk_model_name"]
     best_model = model_bundle["risk_models"][best_model_name]
 
@@ -918,7 +1134,7 @@ def render_simulation_tab(df: pd.DataFrame, model_bundle):
         )
 
     if st.session_state.simulation_log:
-        st.markdown("#### Live Stream of Simulated Loan Applications")
+        st.markdown("#### Simulated Loan Applications Log")
         sim_df = pd.DataFrame(st.session_state.simulation_log)
         st.dataframe(sim_df.head(20), use_container_width=True, hide_index=True)
 
@@ -931,7 +1147,7 @@ def render_simulation_tab(df: pd.DataFrame, model_bundle):
         fig.update_layout(yaxis=dict(tickformat=".0%"), xaxis_title="Simulation #")
         st.plotly_chart(fig, use_container_width=True)
     else:
-        st.info("Click the button to start streaming simulated loan applications.")
+        st.info("Click the button to generate simulated loan applications.")
 
 
 def main():
@@ -944,7 +1160,7 @@ def main():
     )
 
     uploaded_file = st.sidebar.file_uploader("Upload loan applications CSV", type=["csv"])
-    df = prepare_dataset(uploaded_file)
+    df, audit_df = prepare_dataset_with_audit(uploaded_file)
     filtered_df = apply_sidebar_filters(df)
 
     model_bundle = load_model_bundle()
@@ -957,7 +1173,7 @@ def main():
             "EDA Dashboard",
             "Risk Prediction",
             "Default & Impact Simulator",
-            "Simulation",
+            "Interactive Risk Simulation",
         ]
     )
     with tabs[0]:
@@ -965,7 +1181,7 @@ def main():
     with tabs[1]:
         render_sql_analytics_tab(filtered_df)
     with tabs[2]:
-        render_eda_tab(filtered_df)
+        render_eda_tab(filtered_df, audit_df)
     with tabs[3]:
         render_prediction_tab(df, model_bundle)
     with tabs[4]:

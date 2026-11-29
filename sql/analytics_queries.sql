@@ -33,7 +33,7 @@ SELECT
     ROUND(
         SUM(CASE WHEN cb_person_default_on_file = 'Y' THEN 1 ELSE 0 END) * 100.0 / NULLIF(COUNT(*), 0),
         2
-    ) AS prior_default_pct,
+    ) AS historical_default_on_file_pct,
     ROUND(SUM(loan_status) * 100.0 / NULLIF(COUNT(*), 0), 2) AS default_rate_pct
 FROM income_cohorts
 GROUP BY income_bracket, bracket_order, person_home_ownership
@@ -129,3 +129,137 @@ SELECT
 FROM loans
 GROUP BY loan_intent
 ORDER BY default_rate_pct DESC;
+
+-- name: intent_exposure_summary
+-- 5. Default Rate & Exposure Concentration by Loan Intent (CTE + Window Share)
+WITH intent_exposure AS (
+    SELECT
+        loan_intent,
+        COUNT(*) AS n_loans,
+        SUM(loan_status) AS default_cases,
+        ROUND(SUM(loan_status) * 100.0 / NULLIF(COUNT(*), 0), 2) AS default_rate_pct,
+        ROUND(SUM(loan_amnt) / 1000000.0, 2) AS total_exposure_millions,
+        ROUND(
+            SUM(CASE WHEN loan_status = 1 THEN loan_amnt ELSE 0 END) / 1000000.0,
+            2
+        ) AS default_exposure_millions,
+        ROUND(AVG(CASE WHEN loan_status = 1 THEN loan_amnt END), 0) AS avg_default_loan_amnt
+    FROM loans
+    GROUP BY loan_intent
+)
+SELECT
+    loan_intent,
+    n_loans,
+    default_cases,
+    default_rate_pct,
+    total_exposure_millions,
+    default_exposure_millions,
+    ROUND(
+        default_exposure_millions * 100.0 / NULLIF(SUM(default_exposure_millions) OVER (), 0),
+        2
+    ) AS default_exposure_share_pct,
+    avg_default_loan_amnt
+FROM intent_exposure
+ORDER BY default_exposure_millions DESC;
+
+-- name: income_bracket_analysis
+-- 6. Income Bracket Default Analysis (Sample Count n & Default Exposure)
+WITH income_tiers AS (
+    SELECT
+        loan_amnt,
+        loan_int_rate,
+        loan_percent_income,
+        loan_status,
+        CASE
+            WHEN person_income < 35000 THEN '<35k'
+            WHEN person_income <= 75000 THEN '35k-75k'
+            WHEN person_income <= 125000 THEN '75k-125k'
+            ELSE '>125k'
+        END AS income_bracket,
+        CASE
+            WHEN person_income < 35000 THEN 1
+            WHEN person_income <= 75000 THEN 2
+            WHEN person_income <= 125000 THEN 3
+            ELSE 4
+        END AS bracket_order
+    FROM loans
+)
+SELECT
+    income_bracket,
+    COUNT(*) AS n_loans,
+    SUM(loan_status) AS default_cases,
+    ROUND(SUM(loan_status) * 100.0 / NULLIF(COUNT(*), 0), 2) AS default_rate_pct,
+    ROUND(AVG(loan_int_rate), 2) AS avg_interest_rate,
+    ROUND(AVG(loan_percent_income) * 100.0, 2) AS avg_dti_pct,
+    ROUND(SUM(loan_amnt) / 1000000.0, 2) AS total_exposure_millions,
+    ROUND(
+        SUM(CASE WHEN loan_status = 1 THEN loan_amnt ELSE 0 END) / 1000000.0,
+        2
+    ) AS default_exposure_millions
+FROM income_tiers
+GROUP BY income_bracket, bracket_order
+ORDER BY bracket_order ASC;
+
+-- name: grade_default_contribution
+-- 7. Default Contribution % by Loan Grade (Window SUM Share)
+WITH grade_summary AS (
+    SELECT
+        loan_grade,
+        COUNT(*) AS n_loans,
+        SUM(loan_status) AS default_cases,
+        ROUND(SUM(loan_status) * 100.0 / NULLIF(COUNT(*), 0), 2) AS default_rate_pct,
+        ROUND(
+            SUM(CASE WHEN loan_status = 1 THEN loan_amnt ELSE 0 END) / 1000000.0,
+            2
+        ) AS default_exposure_millions
+    FROM loans
+    GROUP BY loan_grade
+)
+SELECT
+    loan_grade,
+    n_loans,
+    default_cases,
+    default_rate_pct,
+    ROUND(
+        default_cases * 100.0 / NULLIF(SUM(default_cases) OVER (), 0),
+        2
+    ) AS share_of_total_defaults_pct,
+    default_exposure_millions,
+    ROUND(
+        default_exposure_millions * 100.0 / NULLIF(SUM(default_exposure_millions) OVER (), 0),
+        2
+    ) AS share_of_default_principal_pct
+FROM grade_summary
+ORDER BY loan_grade ASC;
+
+-- name: top_high_exposure_categories
+-- 8. Top 10 High-Exposure Loan Categories (Intent x Grade Ordered by Defaulted Principal)
+WITH category_metrics AS (
+    SELECT
+        loan_intent || ' · Grade ' || loan_grade AS loan_category,
+        loan_intent,
+        loan_grade,
+        COUNT(*) AS n_loans,
+        SUM(loan_status) AS default_cases,
+        ROUND(SUM(loan_status) * 100.0 / NULLIF(COUNT(*), 0), 2) AS default_rate_pct,
+        ROUND(SUM(loan_amnt) / 1000000.0, 2) AS total_exposure_millions,
+        ROUND(
+            SUM(CASE WHEN loan_status = 1 THEN loan_amnt ELSE 0 END) / 1000000.0,
+            2
+        ) AS default_exposure_millions
+    FROM loans
+    GROUP BY loan_intent, loan_grade
+)
+SELECT
+    DENSE_RANK() OVER (ORDER BY default_exposure_millions DESC, default_rate_pct DESC) AS exposure_rank,
+    loan_category,
+    loan_intent,
+    loan_grade,
+    n_loans,
+    default_cases,
+    default_rate_pct,
+    total_exposure_millions,
+    default_exposure_millions
+FROM category_metrics
+ORDER BY default_exposure_millions DESC, default_rate_pct DESC
+LIMIT 10;
