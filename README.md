@@ -1,98 +1,139 @@
-# Customer Risk Score & Fraud Detection Dashboard
+# Credit Risk & Default Decision Analytics Platform
 
-Monitor customer credit risk segments and highlight potential fraud with an interactive Streamlit dashboard powered by machine learning models.
+A consulting-grade **Decision Analytics** portfolio project built natively on the **Kaggle Credit Risk Dataset (`laotse/credit-risk-dataset`)** to quantify loan portfolio exposure, isolate high-risk borrower cohorts via SQL analytics, score default probabilities with explainable machine learning, and optimize manual underwriting thresholds using a **Net Financial Savings** framework.
 
-## 🎯 Objective
+---
 
-- Classify customers into **Low**, **Medium**, and **High** risk tiers using transactional and behavioral data.
-- Detect anomalous behaviour with an Isolation Forest fraud detector.
-- Provide rich EDA visuals, explainable predictions, and a live simulation feed for business users.
+## 1. Business Problem
 
-## 📁 Project Structure
+Consumer and personal lending portfolios face two coupled profitability risks:
+
+1. **Concentrated Credit Default Exposure:** High debt-to-income ratios (`loan_percent_income`), renter liquidity constraints, and sub-prime credit grades (`D–G`) create sharp non-linear default cliffs that erode net interest margin.
+2. **Underwriting Review Cost vs. Loss Prevention Trade-off:** Flagging too many marginal applications inflates manual underwriting expenses, while overly conservative cutoffs let high-principal defaults slip onto the balance sheet.
+
+This platform translates **32,409** cleaned loan applications (**$310.88M** total principal exposure) into **executive portfolio KPIs**, **SQL-driven cohort diagnostics**, **SHAP-explainable underwriting scores**, and **cost-aware threshold simulation**.
+
+---
+
+## 2. System Architecture (`kagglehub` + Python + SQLite + ML + Streamlit)
 
 ```
-customer-risk-fraud-dashboard/
-├── app.py                         # Streamlit web application
+┌───────────────────────────┐      ┌──────────────────────────────────┐
+│   fetch_data.py           │      │   sql/analytics_queries.sql      │
+│   Downloads Kaggle        ├─────►│   CTEs, LAG(), DENSE_RANK()      │
+│   laotse/credit-risk      │      └────────────────┬─────────────────┘
+└─────────────┬─────────────┘                       │
+              ▼                                     ▼
+┌───────────────────────────┐      ┌──────────────────────────────────┐
+│   data_utils.py           │      │   sql_analytics.py               │
+│   Schema & hygiene rules  ├─────►│   In-memory SQLite (`loans`)     │
+└─────────────┬─────────────┘      └────────────────┬─────────────────┘
+              │                                     │
+              ▼                                     ▼
+┌───────────────────────────┐      ┌──────────────────────────────────┐
+│   model_training.py       │      │   app.py (6-Tab Streamlit UI)    │
+│   • Logistic Regression   │      │   1. Overview (Executive KPIs)   │
+│   • Decision Tree         ├─────►│   2. SQL Analytics               │
+│   • Isolation Forest      │      │   3. EDA Dashboard               │
+│   → credit_risk_model.pkl │      │   4. Risk Prediction + SHAP      │
+│   → model_metrics.json    │      │   5. Default & Impact Simulator  │
+└───────────────────────────┘      │   6. Real-Time Simulation        │
+                                   └──────────────────────────────────┘
+```
+
+### Repository Structure
+
+```text
+python-customer-risk-fraud-dashboard-main/
+├── app.py                        # 6-tab Streamlit Decision Analytics dashboard
+├── fetch_data.py                 # Downloads laotse/credit-risk-dataset via kagglehub
+├── data_utils.py                 # Native schema definitions & outlier cleaning
+├── model_training.py             # ColumnTransformer + ML training & evaluation pipeline
+├── sql_analytics.py              # In-memory SQLite query runner (`loans` table)
+├── sql/
+│   └── analytics_queries.sql     # Analytical SQL queries (CTEs, LAG, DENSE_RANK)
 ├── data/
-│   └── transactions.csv           # Synthetic customer dataset (~800 rows)
+│   └── credit_risk_dataset.csv   # Kaggle Credit Risk Dataset (32,581 raw / 32,409 clean)
 ├── models/
-│   ├── fraud_model.pkl            # Persisted pipelines (risk + fraud)
-│   └── model_metrics.json         # Evaluation metrics for all models
+│   ├── credit_risk_model.pkl     # Persisted sklearn pipelines (LR, DT, Isolation Forest)
+│   └── model_metrics.json        # Accuracy, Precision, Recall, F1, ROC-AUC benchmarks
 ├── notebooks/
-│   └── risk_model_training.ipynb  # EDA and model development notebook
-├── model_training.py              # Utility script to retrain models
-├── requirements.txt               # Python dependencies
+│   └── risk_model_training.ipynb # Exploratory model development notebook
+├── sample_upload.csv             # 50-row native schema CSV for upload testing
+├── requirements.txt              # Pinned Python dependencies + kagglehub
 └── README.md
 ```
 
-## 🧾 Dataset Overview
+---
 
-Synthetic observations representing customer behaviour:
+## 3. Dataset & Model Benchmarks
 
-| Column | Description |
-| ------ | ----------- |
-| `customer_id` | Unique identifier |
-| `age` | Customer age |
-| `income` | Monthly income (₹) |
-| `transactions_per_month` | Count of monthly transactions |
-| `avg_transaction_amount` | Mean spend per transaction (₹) |
-| `credit_score` | Bureau score (300–850) |
-| `late_payments` | Delinquency count per year |
-| `fraud_flag` | 1 if labelled fraudulent transaction |
-| `risk_level` | Target label: Low / Medium / High |
+### Native Loan-Application Schema (`laotse/credit-risk-dataset`)
+- **Borrower Profile:** `person_age`, `person_income` ($), `person_home_ownership` (`RENT`, `MORTGAGE`, `OWN`, `OTHER`), `person_emp_length` (years), `cb_person_default_on_file` (`Y`/`N`), `cb_person_cred_hist_length` (years)
+- **Loan Terms & Structure:** `loan_intent` (`EDUCATION`, `MEDICAL`, `VENTURE`, `PERSONAL`, `DEBTCONSOLIDATION`, `HOMEIMPROVEMENT`), `loan_grade` (`A`–`G`), `loan_amnt` ($), `loan_int_rate` (%), `loan_percent_income`
+- **Target:** `loan_status` (`0` = Performing, `1` = Default — **21.9%** default rate, **$76.93M** defaulted principal across **32,409** cleaned records after removing impossible age > 100 / employment > 60 entries and exact duplicates)
 
-Feel free to replace `data/transactions.csv` with your institution’s extract (headers must match).
+### Model Performance (`models/model_metrics.json`)
 
-## 🤖 Models
+| Model | Task | Accuracy | Precision | Recall | F1-Macro | ROC-AUC |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: |
+| **Decision Tree** (Selected Best) | Default Classification | **0.916** | **0.861** | **0.737** | **0.871** | **0.908** |
+| **Logistic Regression** | Default Classification | 0.806 | 0.539 | 0.782 | 0.753 | 0.872 |
+| **Isolation Forest** | Anomaly Detection | 0.760 | 0.393 | 0.180 | 0.552 | 0.662 |
 
-- **Risk Scoring**: Logistic Regression and Decision Tree (best selected automatically).
-- **Fraud Detection**: Isolation Forest (unsupervised anomaly detector).
-- **Explainability**: Optional SHAP-based feature impact visualisation.
+---
 
-Evaluation reports are stored in `models/model_metrics.json` and surfaced in the dashboard.
+## 4. Key SQL Insights (`sql/analytics_queries.sql`)
 
-## 📊 Dashboard Features
+All SQL queries run live against an in-memory `sqlite3` `loans` table reflecting active sidebar filters (`loan_grade`, `loan_intent`, `person_home_ownership`, `cb_person_default_on_file`):
 
-- **Overview**: Portfolio KPIs, risk mix pie chart, fraud bar chart, model metrics table.
-- **EDA Dashboard**: Interactive histograms, scatter plots, correlation heatmap.
-- **Risk Prediction**: Customer input form with probability distribution, alert if high-risk probability ≥ 0.8, downloadable report.
-- **Fraud Detection**: Anomaly density map, suspected fraud cases table + export.
-- **Simulation**: Real-time synthetic transaction stream to stress-test the model.
+1. **Income & Home Ownership Cohort Vulnerability (CTEs + Aggregations):**
+   - **RENT + `<35k` Income** experiences a **53.06% default rate** across **4,363** loans (**$25.57M** exposure), versus **1.46%** for **OWN + `35k–75k`** and **8.65%** for **MORTGAGE + `>75k`** (**$72.19M** exposure).
+   - **RENT + `35k–75k`** carries the single largest exposure concentration at **$84.05M** (**9,237** loans, **26.40%** default rate).
+2. **Grade-over-Grade Risk Cliff (`LAG` Window Function):**
+   - Portfolio default risk exhibits a sharp structural cliff at **Grade D**, jumping **+38.29 percentage points** from Grade C (**20.76%**) to Grade D (**59.05%**, **$22.74M** defaulted principal — the largest dollar default loss of any grade).
+   - **Grade G** reaches a **98.44% default rate** (63 of 64 loans defaulted, **20.25%** average interest rate).
+3. **Loan Intent & Affordability Breakdown:**
+   - **DEBTCONSOLIDATION** leads default incidence (**28.68%**, 1,488 defaults, **$49.84M** exposure), followed by **MEDICAL** (**26.76%**) and **HOMEIMPROVEMENT** (**26.15%**).
+   - **VENTURE** carries the lowest default rate (**14.86%**), while **EDUCATION** holds the largest total principal (**$60.75M**, **17.26%** default rate).
+4. **Top 15 Highest-Exposure Defaulted Loans (`DENSE_RANK` Partitioned by Intent):**
+   - Surfaces the **$35,000** maximum-principal defaults within each `loan_intent` for post-mortem underwriting audit.
 
-References for write-up: KreditBee / Paytm (India) and Stripe (global) customer risk and fraud modelling use-cases.
+---
 
-## 🚀 Getting Started
+## 5. Financial Impact & Threshold Optimization Framework
 
-1. **Create and activate** a Python 3.10+ environment.
-2. **Install dependencies**
+In the **Default & Impact Simulator** tab, stakeholders tune three operating parameters:
+
+- **Default Probability Threshold ($t \in [0.30, 0.95]$)**
+- **Avg. Manual Review Cost per Flagged Loan ($C_{\text{review}}$, default $500)**
+- **Loss Recovery / Prevention Rate ($r$, default 70%)**
+
+$$\text{Credit Loss Prevented} = \sum_{i \in \text{TP}(t)} \text{Loan Principal}_i \times r$$
+
+$$\text{Total Manual Review Cost} = \bigl(\text{TP}(t) + \text{FP}(t)\bigr) \times C_{\text{review}}$$
+
+$$\text{Net Financial Savings} = \text{Credit Loss Prevented} - \text{Total Manual Review Cost}$$
+
+At baseline assumptions ($500 review cost, 70% loss recovery):
+- A conservative threshold (`0.75`) achieves high underwriting precision (**4,894 TP**, **255 FP**), generating **$37.20M** in Net Financial Savings.
+- Sweeping the threshold curve identifies the profit-maximizing cutoff near **0.35** (**5,860 TP**, **3,851 FP**), lifting Net Financial Savings to **$41.49M**.
+
+---
+
+## 6. Setup & Execution
+
+1. **Create and activate a Python 3.10+ environment**, then install dependencies:
    ```bash
    pip install -r requirements.txt
    ```
-3. **(Optional) Retrain models**
+2. **(Optional) Re-download the Kaggle dataset and retrain models:**
    ```bash
+   python fetch_data.py
    python model_training.py
    ```
-4. **Launch the dashboard**
+3. **Launch the Streamlit application:**
    ```bash
    streamlit run app.py
    ```
-5. Navigate to [http://localhost:8501](http://localhost:8501) in your browser.
-
-## 📓 Notebook
-
-Run `notebooks/risk_model_training.ipynb` for a detailed walk-through covering:
-
-- Data quality checks and descriptive statistics.
-- Seaborn/matplotlib visualisations (distribution, boxplots, correlation).
-- Pipeline creation, training, and evaluation for all models.
-- Model persistence for the Streamlit app.
-
-## 🛡️ Notes
-
-- The project defaults to the synthetic dataset but supports CSV uploads with identical schema.
-- SHAP plots are optional; install the package to enable feature attribution charts.
-- Extend the simulation tab or integrate with streaming data sources for real-time deployments.
-
-Happy modelling!
-
-
+4. Open [http://localhost:8501](http://localhost:8501) in your browser.

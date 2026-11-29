@@ -1,64 +1,59 @@
 {
   "logistic_regression": {
-    "accuracy": 0.90625,
-    "f1_macro": 0.781497013923623,
-    "f1_weighted": 0.9211057032562554,
+    "accuracy": 0.8059240975007713,
+    "precision": 0.5388726919339164,
+    "recall": 0.7820874471086037,
+    "f1_macro": 0.7527506127296402,
+    "f1_weighted": 0.8172451321825824,
+    "roc_auc": 0.8715641481560705,
     "confusion_matrix": [
       [
-        5,
-        0,
-        0
+        4115,
+        949
       ],
       [
-        0,
-        77,
-        3
-      ],
-      [
-        11,
-        1,
-        63
+        309,
+        1109
       ]
     ],
-    "classification_report": "              precision    recall  f1-score   support\n\n        High       0.31      1.00      0.48         5\n         Low       0.99      0.96      0.97        80\n      Medium       0.95      0.84      0.89        75\n\n    accuracy                           0.91       160\n   macro avg       0.75      0.93      0.78       160\nweighted avg       0.95      0.91      0.92       160\n"
+    "classification_report": "              precision    recall  f1-score   support\n\n           0       0.93      0.81      0.87      5064\n           1       0.54      0.78      0.64      1418\n\n    accuracy                           0.81      6482\n   macro avg       0.73      0.80      0.75      6482\nweighted avg       0.84      0.81      0.82      6482\n"
   },
   "decision_tree": {
-    "accuracy": 0.69375,
-    "f1_macro": 0.5207713320920869,
-    "f1_weighted": 0.708094643825776,
+    "accuracy": 0.9163838321505708,
+    "precision": 0.8607907742998353,
+    "recall": 0.736953455571227,
+    "f1_macro": 0.8708072833007965,
+    "f1_weighted": 0.9139688669647646,
+    "roc_auc": 0.9082011883992095,
     "confusion_matrix": [
       [
-        1,
-        0,
-        4
+        4895,
+        169
       ],
       [
-        2,
-        62,
-        16
-      ],
-      [
-        10,
-        17,
-        48
+        373,
+        1045
       ]
     ],
-    "classification_report": "              precision    recall  f1-score   support\n\n        High       0.08      0.20      0.11         5\n         Low       0.78      0.78      0.78        80\n      Medium       0.71      0.64      0.67        75\n\n    accuracy                           0.69       160\n   macro avg       0.52      0.54      0.52       160\nweighted avg       0.73      0.69      0.71       160\n"
+    "classification_report": "              precision    recall  f1-score   support\n\n           0       0.93      0.97      0.95      5064\n           1       0.86      0.74      0.79      1418\n\n    accuracy                           0.92      6482\n   macro avg       0.89      0.85      0.87      6482\nweighted avg       0.91      0.92      0.91      6482\n"
   },
   "isolation_forest": {
-    "accuracy": 0.7275,
-    "f1_macro": 0.5114517502577204,
-    "f1_weighted": 0.6836405808793868,
+    "accuracy": 0.7599123700206732,
+    "precision": 0.3930885529157667,
+    "recall": 0.17974040632054175,
+    "f1_macro": 0.551942314608719,
+    "f1_weighted": 0.7236777321959547,
+    "roc_auc": 0.6615599856978607,
     "confusion_matrix": [
       [
-        557,
-        55
+        23354,
+        1967
       ],
       [
-        163,
-        25
+        5814,
+        1274
       ]
     ],
-    "classification_report": "              precision    recall  f1-score   support\n\n           0       0.77      0.91      0.84       612\n           1       0.31      0.13      0.19       188\n\n    accuracy                           0.73       800\n   macro avg       0.54      0.52      0.51       800\nweighted avg       0.67      0.73      0.68       800\n"
+    "classification_report": "              precision    recall  f1-score   support\n\n           0       0.80      0.92      0.86     25321\n           1       0.39      0.18      0.25      7088\n\n    accuracy                           0.76     32409\n   macro avg       0.60      0.55      0.55     32409\nweighted avg       0.71      0.76      0.72     32409\n"
   }
 }

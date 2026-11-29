@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import sys
 from pathlib import Path
 from typing import Dict
 
@@ -9,7 +10,23 @@ import numpy as np
 import pandas as pd
 import plotly.express as px
 import plotly.graph_objects as go
+from plotly.subplots import make_subplots
 import streamlit as st
+
+BASE_DIR = Path(__file__).resolve().parent
+if str(BASE_DIR) not in sys.path:
+    sys.path.insert(0, str(BASE_DIR))
+
+from data_utils import (
+    ALL_FEATURES,
+    CATEGORICAL_FEATURES,
+    LOAN_GRADE_ORDER,
+    NUMERIC_FEATURES,
+    REQUIRED_COLUMNS,
+    TARGET_COLUMN,
+    clean_credit_data,
+)
+from sql_analytics import run_analytics_queries
 
 try:
     import shap  # type: ignore
@@ -18,32 +35,51 @@ try:
 except Exception:  # pragma: no cover - optional dependency
     SHAP_AVAILABLE = False
 
-BASE_DIR = Path(__file__).resolve().parent
-MODEL_PATH = BASE_DIR / "models" / "fraud_model.pkl"
+MODEL_PATH = BASE_DIR / "models" / "credit_risk_model.pkl"
 METRICS_PATH = BASE_DIR / "models" / "model_metrics.json"
-DATA_PATH = BASE_DIR / "data" / "transactions.csv"
+DATA_PATH = BASE_DIR / "data" / "credit_risk_dataset.csv"
 
-RISK_COLORS = {"Low": "#2ecc71", "Medium": "#f39c12", "High": "#e74c3c"}
-FEATURE_COLUMNS = [
-    "age",
-    "income",
-    "transactions_per_month",
-    "avg_transaction_amount",
-    "credit_score",
-    "late_payments",
-]
-
+STATUS_COLORS = {"Performing": "#2980b9", "Default": "#c0392b"}
+GRADE_COLORS = {
+    "A": "#2ecc71",
+    "B": "#27ae60",
+    "C": "#f1c40f",
+    "D": "#e67e22",
+    "E": "#d35400",
+    "F": "#e74c3c",
+    "G": "#8e44ad",
+}
+INTENT_COLORS = {
+    "DEBTCONSOLIDATION": "#e74c3c",
+    "MEDICAL": "#e67e22",
+    "HOMEIMPROVEMENT": "#f39c12",
+    "PERSONAL": "#3498db",
+    "EDUCATION": "#2ecc71",
+    "VENTURE": "#9b59b6",
+}
 
 st.set_page_config(
-    page_title="Customer Risk Score & Fraud Detection Dashboard",
+    page_title="Credit Risk & Default Decision Analytics Dashboard",
     page_icon="🛡️",
     layout="wide",
 )
 
 
+def format_usd_compact(amount: float) -> str:
+    """Format USD amounts in Millions, Thousands, or exact Dollars."""
+    abs_amt = abs(amount)
+    sign = "-" if amount < 0 else ""
+    if abs_amt >= 1e6:
+        return f"{sign}${abs_amt / 1e6:,.2f}M"
+    if abs_amt >= 1e3:
+        return f"{sign}${abs_amt / 1e3:,.1f}K"
+    return f"{sign}${abs_amt:,.0f}"
+
+
 @st.cache_data(show_spinner=False)
 def load_sample_data() -> pd.DataFrame:
-    return pd.read_csv(DATA_PATH)
+    raw = pd.read_csv(DATA_PATH)
+    return clean_credit_data(raw)
 
 
 @st.cache_resource(show_spinner=False)
@@ -52,371 +88,900 @@ def load_model_bundle():
 
 
 @st.cache_data(show_spinner=False)
-def load_metrics() -> Dict[str, Dict[str, float]]:
+def load_metrics() -> Dict[str, Dict[str, object]]:
     if METRICS_PATH.exists():
-        return json.loads(METRICS_PATH.read_text())
+        return json.loads(METRICS_PATH.read_text(encoding="utf-8"))
     return {}
 
 
 def prepare_dataset(uploaded_file) -> pd.DataFrame:
     if uploaded_file is None:
-        st.info("Using bundled sample dataset. Upload your own CSV to override.")
+        st.sidebar.info("Using Kaggle Credit Risk Dataset (`laotse/credit-risk-dataset`).")
         return load_sample_data()
     try:
         df = pd.read_csv(uploaded_file)
-        missing = [col for col in FEATURE_COLUMNS + ["risk_level", "fraud_flag"] if col not in df.columns]
+        missing = [col for col in REQUIRED_COLUMNS if col not in df.columns]
         if missing:
             st.warning(
-                "Uploaded file is missing expected columns. "
-                f"Falling back to sample dataset. Missing: {', '.join(missing)}"
+                "Uploaded file is missing required loan schema columns. "
+                f"Falling back to bundled Kaggle dataset. Missing: {', '.join(missing)}"
             )
             return load_sample_data()
-        return df
+        return clean_credit_data(df)
     except Exception as exc:  # pragma: no cover - user input validation
         st.error(f"Unable to read uploaded file: {exc}")
         return load_sample_data()
 
 
-@st.cache_data(show_spinner=False)
-def compute_summary(df: pd.DataFrame) -> Dict[str, pd.DataFrame]:
-    risk_counts = df["risk_level"].value_counts().reindex(["Low", "Medium", "High"]).fillna(0)
-    fraud_counts = df["fraud_flag"].value_counts().rename(index={0: "Normal", 1: "Fraudulent"})
-    summary_stats = df[FEATURE_COLUMNS].describe().T
-    return {
-        "risk_counts": risk_counts,
-        "fraud_counts": fraud_counts,
-        "summary_stats": summary_stats,
-    }
+def apply_sidebar_filters(df: pd.DataFrame) -> pd.DataFrame:
+    """Render sidebar segmentation filters and return filtered DataFrame."""
+    st.sidebar.markdown("---")
+    st.sidebar.subheader("Portfolio Filters")
 
+    grade_options = [g for g in LOAN_GRADE_ORDER if g in df["loan_grade"].unique()]
+    intent_options = sorted(df["loan_intent"].dropna().unique().tolist())
+    home_options = sorted(df["person_home_ownership"].dropna().unique().tolist())
+    prior_default_options = sorted(df["cb_person_default_on_file"].dropna().unique().tolist())
 
-def render_overview_tab(df: pd.DataFrame, metrics: Dict[str, Dict[str, float]]):
-    st.subheader("Portfolio Snapshot")
-    summary = compute_summary(df)
-
-    cols = st.columns(3)
-    cols[0].metric("Total Customers", f"{len(df):,}")
-    cols[1].metric("Fraud Cases", f"{int(df['fraud_flag'].sum()):,}")
-    cols[2].metric(
-        "High-Risk Share",
-        f"{summary['risk_counts'].get('High', 0) / len(df) * 100:.1f}%",
+    selected_grades = st.sidebar.multiselect(
+        "Loan Grade", options=grade_options, default=grade_options
+    )
+    selected_intents = st.sidebar.multiselect(
+        "Loan Intent", options=intent_options, default=intent_options
+    )
+    selected_homes = st.sidebar.multiselect(
+        "Home Ownership", options=home_options, default=home_options
+    )
+    selected_prior_defaults = st.sidebar.multiselect(
+        "Prior Default on File", options=prior_default_options, default=prior_default_options
     )
 
-    pie_fig = px.pie(
-        values=summary["risk_counts"],
-        names=summary["risk_counts"].index,
-        color=summary["risk_counts"].index,
-        color_discrete_map=RISK_COLORS,
-        title="Risk Level Composition",
-        hole=0.35,
-    )
-    fraud_fig = px.bar(
-        x=summary["fraud_counts"].index,
-        y=summary["fraud_counts"].values,
-        color=summary["fraud_counts"].index,
-        color_discrete_sequence=["#2980b9", "#c0392b"],
-        title="Fraud vs Normal Transactions",
-    )
+    filtered = df[
+        df["loan_grade"].isin(selected_grades)
+        & df["loan_intent"].isin(selected_intents)
+        & df["person_home_ownership"].isin(selected_homes)
+        & df["cb_person_default_on_file"].isin(selected_prior_defaults)
+    ]
+    st.sidebar.caption(f"Active cohort: **{len(filtered):,}** of **{len(df):,}** loan applications")
+    return filtered
 
-    st.plotly_chart(pie_fig, use_container_width=True)
-    st.plotly_chart(fraud_fig, use_container_width=True)
 
-    st.markdown("### Model Performance")
-    if not metrics:
-        st.info("Model metrics file not found. Run the training notebook to generate metrics.")
+def render_overview_tab(df: pd.DataFrame, metrics: Dict[str, Dict[str, object]]):
+    st.subheader("Executive Credit Portfolio Snapshot")
+    if df.empty:
+        st.warning("No records match the current sidebar filters. Adjust filters to view metrics.")
         return
 
-    metrics_df = pd.DataFrame(metrics).T[["accuracy", "f1_macro", "f1_weighted"]]
-    st.dataframe(metrics_df.style.format("{:.3f}"), use_container_width=True)
+    total_exposure_m = df["loan_amnt"].sum() / 1e6
+    default_exposure_m = df.loc[df[TARGET_COLUMN] == 1, "loan_amnt"].sum() / 1e6
+    default_count = int(df[TARGET_COLUMN].sum())
+    default_rate = df[TARGET_COLUMN].mean() * 100
+
+    cols = st.columns(4)
+    cols[0].metric("Total Loan Applications", f"{len(df):,}")
+    cols[1].metric("Total Loan Exposure", f"${total_exposure_m:,.2f}M")
+    cols[2].metric(
+        "Default Exposure Identified",
+        f"${default_exposure_m:,.2f}M",
+        delta=f"{default_count:,} defaulted loans",
+        delta_color="inverse",
+    )
+    cols[3].metric("Portfolio Default Rate", f"{default_rate:.1f}%")
+
+    # Loan Grade Progression Dual-Axis Chart
+    grade_df = (
+        df.assign(default_exposure=np.where(df[TARGET_COLUMN] == 1, df["loan_amnt"], 0.0))
+        .groupby("loan_grade", as_index=False)
+        .agg(
+            total_exposure_m=("loan_amnt", lambda s: s.sum() / 1e6),
+            default_exposure_m=("default_exposure", lambda s: s.sum() / 1e6),
+            default_rate_pct=(TARGET_COLUMN, lambda s: s.mean() * 100),
+            avg_int_rate=("loan_int_rate", "mean"),
+            loan_count=("loan_amnt", "count"),
+        )
+    )
+    grade_df["loan_grade"] = pd.Categorical(
+        grade_df["loan_grade"], categories=LOAN_GRADE_ORDER, ordered=True
+    )
+    grade_df = grade_df.sort_values("loan_grade")
+
+    grade_fig = make_subplots(specs=[[{"secondary_y": True}]])
+    grade_fig.add_trace(
+        go.Bar(
+            x=grade_df["loan_grade"],
+            y=grade_df["total_exposure_m"],
+            name="Total Exposure ($M)",
+            marker_color="#3498db",
+            opacity=0.8,
+        ),
+        secondary_y=False,
+    )
+    grade_fig.add_trace(
+        go.Scatter(
+            x=grade_df["loan_grade"],
+            y=grade_df["default_rate_pct"],
+            name="Default Rate (%)",
+            mode="lines+markers",
+            line=dict(color="#e74c3c", width=3),
+            marker=dict(size=9),
+            customdata=np.stack(
+                [grade_df["default_exposure_m"], grade_df["avg_int_rate"], grade_df["loan_count"]],
+                axis=-1,
+            ),
+            hovertemplate=(
+                "Grade %{x}<br>"
+                "Default Rate: %{y:.2f}%<br>"
+                "Default Exposure: $%{customdata[0]:.2f}M<br>"
+                "Avg Interest Rate: %{customdata[1]:.2f}%<br>"
+                "Loans: %{customdata[2]:,.0f}<extra></extra>"
+            ),
+        ),
+        secondary_y=True,
+    )
+    grade_fig.update_layout(
+        title="Loan Exposure ($M) & Default Rate (%) Across Credit Grades (A–G)",
+        hovermode="x unified",
+        legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1),
+    )
+    grade_fig.update_xaxes(title_text="Loan Grade")
+    grade_fig.update_yaxes(title_text="Total Loan Exposure ($M)", secondary_y=False)
+    grade_fig.update_yaxes(title_text="Default Rate (%)", secondary_y=True)
+    st.plotly_chart(grade_fig, use_container_width=True)
+
+    chart_col1, chart_col2 = st.columns(2)
+    with chart_col1:
+        grade_counts = (
+            df["loan_grade"]
+            .value_counts()
+            .reindex([g for g in LOAN_GRADE_ORDER if g in df["loan_grade"].unique()])
+            .fillna(0)
+        )
+        pie_fig = px.pie(
+            values=grade_counts.values,
+            names=grade_counts.index,
+            color=grade_counts.index,
+            color_discrete_map=GRADE_COLORS,
+            title="Portfolio Composition by Loan Grade",
+            hole=0.4,
+        )
+        st.plotly_chart(pie_fig, use_container_width=True)
+
+    with chart_col2:
+        status_counts = (
+            df[TARGET_COLUMN]
+            .value_counts()
+            .rename(index={0: "Performing", 1: "Default"})
+            .reindex(["Performing", "Default"])
+            .fillna(0)
+        )
+        status_fig = px.bar(
+            x=status_counts.index,
+            y=status_counts.values,
+            color=status_counts.index,
+            color_discrete_map=STATUS_COLORS,
+            title="Performing vs Defaulted Loans",
+            labels={"x": "Loan Status", "y": "Applications"},
+            text_auto=",",
+        )
+        st.plotly_chart(status_fig, use_container_width=True)
+
+    st.markdown("### Model Performance Benchmarks")
+    if not metrics:
+        st.info("Model metrics file not found. Run `python model_training.py` to generate metrics.")
+        return
+
+    desired_cols = ["accuracy", "precision", "recall", "f1_macro", "f1_weighted", "roc_auc"]
+    metrics_df = pd.DataFrame(metrics).T
+    available_cols = [c for c in desired_cols if c in metrics_df.columns]
+    display_df = metrics_df[available_cols].astype(float)
+    display_df.index = [idx.replace("_", " ").title() for idx in display_df.index]
+    st.dataframe(display_df.style.format("{:.3f}"), use_container_width=True)
+
+
+def render_sql_analytics_tab(df: pd.DataFrame):
+    st.subheader("SQL Decision Analytics Layer (In-Memory SQLite)")
+    st.caption(
+        "Executes analytical SQL queries (CTEs, `LAG`, `DENSE_RANK`) from "
+        "`sql/analytics_queries.sql` against the active filtered `loans` cohort."
+    )
+
+    if df.empty:
+        st.warning("No records match the current sidebar filters. Adjust filters to run SQL analytics.")
+        return
+
+    sql_results = run_analytics_queries(df)
+
+    # 1. Income & Home Ownership Risk Cohort Analysis
+    st.markdown("### 1. Income & Home Ownership Cohort Risk Analysis")
+    cohort_res = sql_results["cohort_analysis"]
+    cohort_df = cohort_res["data"]
+    st.dataframe(cohort_df, use_container_width=True, hide_index=True)
+
+    cohort_fig = px.bar(
+        cohort_df,
+        x="income_bracket",
+        y="default_rate_pct",
+        color="person_home_ownership",
+        barmode="group",
+        text="default_rate_pct",
+        hover_data=[
+            "total_loans",
+            "avg_interest_rate",
+            "total_exposure_millions",
+            "prior_default_pct",
+        ],
+        title="Default Rate (%) Across Income Brackets & Home Ownership",
+        labels={
+            "income_bracket": "Annual Income Bracket ($)",
+            "default_rate_pct": "Default Rate (%)",
+            "person_home_ownership": "Home Ownership",
+        },
+    )
+    cohort_fig.update_traces(texttemplate="%{text:.1f}%", textposition="outside")
+    st.plotly_chart(cohort_fig, use_container_width=True)
+    with st.expander("View SQL Query — Income & Home Ownership Cohort Analysis"):
+        st.code(cohort_res["sql"], language="sql")
+
+    # 2. Loan Grade Risk Progression (LAG)
+    st.markdown("### 2. Loan Grade Risk Progression (`LAG` Window Function)")
+    grade_res = sql_results["grade_progression"]
+    grade_df = grade_res["data"]
+    st.dataframe(grade_df, use_container_width=True, hide_index=True)
+
+    grade_fig = make_subplots(specs=[[{"secondary_y": True}]])
+    grade_fig.add_trace(
+        go.Bar(
+            x=grade_df["loan_grade"],
+            y=grade_df["default_exposure_millions"],
+            name="Default Exposure ($M)",
+            marker_color="#e67e22",
+            opacity=0.85,
+        ),
+        secondary_y=False,
+    )
+    grade_fig.add_trace(
+        go.Scatter(
+            x=grade_df["loan_grade"],
+            y=grade_df["grade_step_default_rate_pp"],
+            name="Step Default Rate Jump (pp)",
+            mode="lines+markers",
+            line=dict(color="#c0392b", width=3),
+        ),
+        secondary_y=True,
+    )
+    grade_fig.update_layout(
+        title="Default Exposure ($M) & Grade-over-Grade Default Rate Step (pp)",
+        hovermode="x unified",
+        legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1),
+    )
+    grade_fig.update_yaxes(title_text="Default Exposure ($M)", secondary_y=False)
+    grade_fig.update_yaxes(title_text="Default Rate Step (pp)", secondary_y=True)
+    st.plotly_chart(grade_fig, use_container_width=True)
+    with st.expander("View SQL Query — Loan Grade Risk Progression"):
+        st.code(grade_res["sql"], language="sql")
+
+    # 3. Top 15 Highest-Exposure Defaulted Loans by Intent (DENSE_RANK)
+    st.markdown("### 3. Top 15 Highest-Exposure Defaulted Loans by Intent (`DENSE_RANK`)")
+    top_res = sql_results["top_default_loans"]
+    top_df = top_res["data"]
+    st.dataframe(top_df, use_container_width=True, hide_index=True)
+
+    if not top_df.empty:
+        top_plot_df = top_df.copy()
+        top_plot_df["loan_label"] = top_plot_df.apply(
+            lambda r: f"Loan #{int(r['loan_id'])} (Rank #{int(r['intent_exposure_rank'])} {r['loan_intent']})",
+            axis=1,
+        )
+        top_fig = px.bar(
+            top_plot_df.sort_values("loan_amnt"),
+            x="loan_amnt",
+            y="loan_label",
+            color="loan_intent",
+            color_discrete_map=INTENT_COLORS,
+            orientation="h",
+            hover_data=[
+                "loan_grade",
+                "person_home_ownership",
+                "person_income",
+                "loan_int_rate",
+                "loan_to_income_pct",
+            ],
+            title="Top 15 Defaulted Loans Ranked Within Intent (DENSE_RANK)",
+            labels={
+                "loan_amnt": "Loan Principal ($)",
+                "loan_label": "Loan (Intent Rank)",
+            },
+        )
+        st.plotly_chart(top_fig, use_container_width=True)
+    else:
+        st.info("No defaulted loans found in the current filter selection.")
+    with st.expander("View SQL Query — Top 15 Defaulted Loans"):
+        st.code(top_res["sql"], language="sql")
+
+    # 4. Loan Intent & Affordability Risk Breakdown
+    st.markdown("### 4. Loan Intent & Affordability Risk Breakdown")
+    intent_res = sql_results["intent_breakdown"]
+    intent_df = intent_res["data"]
+    st.dataframe(intent_df, use_container_width=True, hide_index=True)
+
+    intent_fig = make_subplots(specs=[[{"secondary_y": True}]])
+    intent_fig.add_trace(
+        go.Bar(
+            x=intent_df["loan_intent"],
+            y=intent_df["default_rate_pct"],
+            name="Default Rate (%)",
+            marker_color=[INTENT_COLORS.get(i, "#34495e") for i in intent_df["loan_intent"]],
+            text=intent_df["default_rate_pct"].map(lambda v: f"{v:.2f}%"),
+            textposition="outside",
+        ),
+        secondary_y=False,
+    )
+    intent_fig.add_trace(
+        go.Scatter(
+            x=intent_df["loan_intent"],
+            y=intent_df["avg_loan_amnt"],
+            name="Avg Loan Amount ($)",
+            mode="lines+markers",
+            line=dict(color="#2c3e50", width=3),
+            marker=dict(size=10),
+        ),
+        secondary_y=True,
+    )
+    intent_fig.update_layout(
+        title="Loan Intent Default Rate (%) vs Average Loan Amount ($)",
+        legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1),
+    )
+    intent_fig.update_yaxes(title_text="Default Rate (%)", secondary_y=False)
+    intent_fig.update_yaxes(title_text="Avg Loan Amount ($)", secondary_y=True)
+    st.plotly_chart(intent_fig, use_container_width=True)
+    with st.expander("View SQL Query — Loan Intent Breakdown"):
+        st.code(intent_res["sql"], language="sql")
 
 
 def render_eda_tab(df: pd.DataFrame):
     st.subheader("Exploratory Data Analysis")
+    if df.empty:
+        st.warning("No records match the current sidebar filters. Adjust filters to inspect EDA.")
+        return
 
-    selected_feature = st.selectbox("Select feature for distribution", FEATURE_COLUMNS)
+    eda_df = df.assign(
+        status_label=df[TARGET_COLUMN].map({0: "Performing", 1: "Default"})
+    )
+
+    selected_feature = st.selectbox("Select numeric feature for distribution", NUMERIC_FEATURES)
     dist_fig = px.histogram(
-        df,
+        eda_df,
         x=selected_feature,
-        nbins=40,
-        color="risk_level",
-        color_discrete_map=RISK_COLORS,
+        nbins=45,
+        color="status_label",
+        color_discrete_map=STATUS_COLORS,
         marginal="box",
-        title=f"{selected_feature} distribution by risk level",
+        title=f"{selected_feature} Distribution by Loan Status",
     )
     st.plotly_chart(dist_fig, use_container_width=True)
 
+    selected_cat = st.selectbox("Select categorical feature for default rate", CATEGORICAL_FEATURES)
+    cat_summary = (
+        df.groupby(selected_cat, as_index=False)
+        .agg(
+            applications=(TARGET_COLUMN, "count"),
+            default_rate_pct=(TARGET_COLUMN, lambda s: s.mean() * 100),
+        )
+        .sort_values("default_rate_pct", ascending=False)
+    )
+    cat_fig = px.bar(
+        cat_summary,
+        x=selected_cat,
+        y="default_rate_pct",
+        text=cat_summary["default_rate_pct"].map(lambda v: f"{v:.1f}%"),
+        color="default_rate_pct",
+        color_continuous_scale="YlOrRd",
+        hover_data=["applications"],
+        title=f"Default Rate (%) by {selected_cat}",
+        labels={"default_rate_pct": "Default Rate (%)"},
+    )
+    cat_fig.update_traces(textposition="outside")
+    st.plotly_chart(cat_fig, use_container_width=True)
+
     st.markdown("#### Correlation Heatmap")
-    corr = df[FEATURE_COLUMNS + ["fraud_flag"]].corr()
+    corr = df[NUMERIC_FEATURES + [TARGET_COLUMN]].corr()
     heatmap_fig = px.imshow(
         corr,
         text_auto=".2f",
         color_continuous_scale="RdBu_r",
-        title="Feature Correlation Matrix",
+        title="Numeric Feature Correlation Matrix",
     )
     st.plotly_chart(heatmap_fig, use_container_width=True)
 
     st.markdown("#### Scatter Analysis")
-    x_feature = st.selectbox("X-axis", FEATURE_COLUMNS, index=2)
-    y_feature = st.selectbox("Y-axis", FEATURE_COLUMNS, index=3)
+    x_feature = st.selectbox("X-axis", NUMERIC_FEATURES, index=4)
+    y_feature = st.selectbox("Y-axis", NUMERIC_FEATURES, index=5)
     scatter_fig = px.scatter(
-        df,
+        eda_df,
         x=x_feature,
         y=y_feature,
-        color="risk_level",
-        color_discrete_map=RISK_COLORS,
-        size="transactions_per_month",
-        hover_data=["customer_id", "credit_score", "late_payments"],
-        title="Risk Clusters",
+        color="status_label",
+        color_discrete_map=STATUS_COLORS,
+        hover_data=["loan_grade", "loan_intent", "person_home_ownership", "person_income", "loan_amnt"],
+        title="Default Risk Clusters",
+        render_mode="webgl",
+        opacity=0.6,
     )
     st.plotly_chart(scatter_fig, use_container_width=True)
 
 
-def make_prediction(model, features: Dict[str, float]) -> Dict[str, float]:
+def make_prediction(model, features: Dict[str, object]) -> Dict[str, object]:
     input_df = pd.DataFrame([features])
-    probabilities = {}
-    if hasattr(model, "predict_proba"):
-        proba = model.predict_proba(input_df)[0]
-        for label, score in zip(model.classes_, proba):
-            probabilities[label] = float(score)
-    prediction = model.predict(input_df)[0]
-    return {"prediction": prediction, "probabilities": probabilities}
+    proba = model.predict_proba(input_df)[0]
+    probabilities = {
+        "Performing (0)": float(proba[0]),
+        "Default Risk (1)": float(proba[1]),
+    }
+    prediction = int(model.predict(input_df)[0])
+    default_prob = float(proba[1])
+    if default_prob >= 0.70:
+        risk_band = "High"
+    elif default_prob >= 0.30:
+        risk_band = "Medium"
+    else:
+        risk_band = "Low"
+    return {
+        "prediction": prediction,
+        "default_prob": default_prob,
+        "risk_band": risk_band,
+        "probabilities": probabilities,
+    }
 
 
 def render_prediction_tab(df: pd.DataFrame, model_bundle):
-    st.subheader("Customer Risk Prediction")
+    st.subheader("Loan Underwriting & Credit Risk Prediction")
     best_model_name = model_bundle["best_risk_model_name"]
     best_model = model_bundle["risk_models"][best_model_name]
-    st.write(f"Using **{best_model_name.replace('_', ' ').title()}** model for predictions.")
+    st.write(f"Using **{best_model_name.replace('_', ' ').title()}** model for default scoring.")
 
-    with st.form("risk_prediction_form"):
-        col1, col2, col3 = st.columns(3)
-        age = col1.number_input("Age", min_value=18, max_value=90, value=int(df["age"].median()))
-        income = col2.number_input(
-            "Monthly Income (₹)",
-            min_value=5000.0,
-            max_value=300000.0,
-            value=float(df["income"].median()),
+    home_options = sorted(df["person_home_ownership"].dropna().unique().tolist())
+    intent_options = sorted(df["loan_intent"].dropna().unique().tolist())
+    grade_options = [g for g in LOAN_GRADE_ORDER if g in df["loan_grade"].unique()]
+    prior_options = sorted(df["cb_person_default_on_file"].dropna().unique().tolist())
+
+    with st.form("credit_risk_prediction_form"):
+        col1, col2, col3, col4 = st.columns(4)
+        person_age = col1.number_input(
+            "Applicant Age", min_value=18, max_value=95, value=int(df["person_age"].median())
+        )
+        person_income = col2.number_input(
+            "Annual Income ($)",
+            min_value=4000.0,
+            max_value=1_000_000.0,
+            value=float(df["person_income"].median()),
             step=1000.0,
         )
-        credit_score = col3.number_input(
-            "Credit Score",
-            min_value=300,
-            max_value=850,
-            value=int(df["credit_score"].median()),
-            step=5,
+        person_emp_length = col3.number_input(
+            "Employment Length (Years)",
+            min_value=0.0,
+            max_value=50.0,
+            value=float(df["person_emp_length"].median()),
+            step=1.0,
         )
-
-        col4, col5, col6 = st.columns(3)
-        transactions_per_month = col4.number_input(
-            "Transactions per Month",
+        cb_person_cred_hist_length = col4.number_input(
+            "Credit History Length (Years)",
             min_value=1,
-            max_value=200,
-            value=int(df["transactions_per_month"].median()),
-        )
-        avg_transaction_amount = col5.number_input(
-            "Average Transaction Amount (₹)",
-            min_value=100.0,
-            max_value=50000.0,
-            value=float(df["avg_transaction_amount"].median()),
-            step=100.0,
-        )
-        late_payments = col6.number_input(
-            "Late Payments per Year",
-            min_value=0,
-            max_value=20,
-            value=int(df["late_payments"].median()),
+            max_value=40,
+            value=int(df["cb_person_cred_hist_length"].median()),
         )
 
-        submitted = st.form_submit_button("Predict Risk")
+        col5, col6, col7 = st.columns(3)
+        loan_amnt = col5.number_input(
+            "Loan Principal ($)",
+            min_value=500,
+            max_value=50_000,
+            value=int(df["loan_amnt"].median()),
+            step=500,
+        )
+        loan_int_rate = col6.number_input(
+            "Interest Rate (%)",
+            min_value=4.0,
+            max_value=30.0,
+            value=float(round(df["loan_int_rate"].median(), 2)),
+            step=0.25,
+        )
+        loan_grade = col7.selectbox("Loan Grade", options=grade_options, index=1 if len(grade_options) > 1 else 0)
+
+        col8, col9, col10 = st.columns(3)
+        person_home_ownership = col8.selectbox("Home Ownership", options=home_options)
+        loan_intent = col9.selectbox("Loan Intent", options=intent_options)
+        cb_person_default_on_file = col10.selectbox("Prior Default on File", options=prior_options)
+
+        submitted = st.form_submit_button("Score Loan Application")
 
     if submitted:
+        loan_percent_income = round(float(loan_amnt) / max(float(person_income), 1.0), 4)
         features = {
-            "age": age,
-            "income": income,
-            "transactions_per_month": transactions_per_month,
-            "avg_transaction_amount": avg_transaction_amount,
-            "credit_score": credit_score,
-            "late_payments": late_payments,
+            "person_age": int(person_age),
+            "person_income": float(person_income),
+            "person_emp_length": float(person_emp_length),
+            "loan_amnt": int(loan_amnt),
+            "loan_int_rate": float(loan_int_rate),
+            "loan_percent_income": loan_percent_income,
+            "cb_person_cred_hist_length": int(cb_person_cred_hist_length),
+            "person_home_ownership": person_home_ownership,
+            "loan_intent": loan_intent,
+            "loan_grade": loan_grade,
+            "cb_person_default_on_file": cb_person_default_on_file,
         }
         result = make_prediction(best_model, features)
-        prediction = result["prediction"]
-        probabilities = result["probabilities"]
+        default_prob = result["default_prob"]
+        risk_band = result["risk_band"]
 
-        proba_value = probabilities.get("High", 0.0)
-        if proba_value >= 0.8:
-            st.error(f"🚨 High risk alert! Probability of High risk is {proba_value:.2%}.")
-        elif prediction == "High":
-            st.warning("⚠️ Customer predicted as High Risk.")
-        elif prediction == "Medium":
-            st.info("🟧 Customer predicted as Medium Risk.")
+        st.caption(f"Computed Debt-to-Income Ratio (`loan_percent_income`): **{loan_percent_income:.1%}**")
+        if default_prob >= 0.70:
+            st.error(f"🚨 High Default Risk! Predicted default probability is {default_prob:.2%}.")
+        elif risk_band == "Medium":
+            st.warning(f"⚠️ Medium Default Risk — predicted default probability is {default_prob:.2%}.")
         else:
-            st.success("🟩 Customer predicted as Low Risk.")
+            st.success(f"🟩 Low Default Risk — predicted default probability is {default_prob:.2%}.")
 
-        if probabilities:
-            st.markdown("#### Prediction Probabilities")
-            prob_fig = go.Figure(
-                data=[
-                    go.Bar(
-                        x=list(probabilities.keys()),
-                        y=list(probabilities.values()),
-                        marker_color=[RISK_COLORS.get(k, "#34495e") for k in probabilities.keys()],
-                    )
-                ]
-            )
-            prob_fig.update_layout(yaxis=dict(tickformat=".0%"), title="Risk Probability Distribution")
-            st.plotly_chart(prob_fig, use_container_width=True)
+        probabilities = result["probabilities"]
+        prob_fig = go.Figure(
+            data=[
+                go.Bar(
+                    x=list(probabilities.keys()),
+                    y=list(probabilities.values()),
+                    marker_color=["#2980b9", "#c0392b"],
+                )
+            ]
+        )
+        prob_fig.update_layout(yaxis=dict(tickformat=".0%"), title="Predicted Outcome Probabilities")
+        st.plotly_chart(prob_fig, use_container_width=True)
 
         if SHAP_AVAILABLE:
             try:
-                with st.spinner("Computing SHAP explanation..."):
-                    background = df[FEATURE_COLUMNS].sample(min(200, len(df)), random_state=42)
-                    explainer = shap.Explainer(best_model, background)
-                    shap_values = explainer(pd.DataFrame([features]))
-                    contributions = pd.DataFrame(
-                        {
-                            "feature": FEATURE_COLUMNS,
-                            "shap_value": shap_values.values[0],
-                        }
-                    ).sort_values("shap_value", key=abs, ascending=False)
+                with st.spinner("Computing SHAP feature attribution..."):
+                    preprocessor = best_model.named_steps["preprocessor"]
+                    classifier = best_model.named_steps["classifier"]
+                    background_raw = df[ALL_FEATURES].sample(min(120, len(df)), random_state=42)
+                    background_matrix = preprocessor.transform(background_raw)
+                    row_matrix = preprocessor.transform(pd.DataFrame([features]))
+                    feature_names = [
+                        name.replace("num__", "").replace("cat__", "")
+                        for name in preprocessor.get_feature_names_out()
+                    ]
+
+                    explainer = shap.Explainer(classifier.predict_proba, background_matrix)
+                    shap_values = explainer(row_matrix)
+                    default_shap = shap_values.values[0, :, 1]
+                    contributions = (
+                        pd.DataFrame({"feature": feature_names, "shap_value": default_shap})
+                        .sort_values("shap_value", key=abs, ascending=False)
+                        .head(12)
+                    )
                     shap_fig = px.bar(
-                        contributions,
+                        contributions.sort_values("shap_value"),
                         x="shap_value",
                         y="feature",
                         orientation="h",
-                        title="Feature impact on risk prediction (SHAP values)",
+                        title="Top Feature Drivers of Default Probability (SHAP values)",
                         color="shap_value",
-                        color_continuous_scale="RdBu",
+                        color_continuous_scale="RdBu_r",
                     )
                     st.plotly_chart(shap_fig, use_container_width=True)
             except Exception as exc:  # pragma: no cover - shap fallback
                 st.warning(f"Unable to generate SHAP explanation: {exc}")
         else:
-            st.caption("Install shap to view explainability plots.")
+            st.caption("Install `shap` to view feature attribution plots.")
 
         download_df = pd.DataFrame([features])
-        download_df.insert(0, "predicted_risk_level", prediction)
-        if probabilities:
-            for label, score in probabilities.items():
-                download_df[f"prob_{label.lower()}"] = score
+        download_df.insert(0, "predicted_risk_band", risk_band)
+        download_df.insert(1, "prob_default", round(default_prob, 4))
         csv_buffer = download_df.to_csv(index=False).encode("utf-8")
         st.download_button(
-            "Download Prediction Report (CSV)",
+            "Download Underwriting Report (CSV)",
             data=csv_buffer,
-            file_name="customer_risk_prediction.csv",
+            file_name="loan_underwriting_prediction.csv",
             mime="text/csv",
         )
 
 
-def render_fraud_tab(df: pd.DataFrame, model_bundle, metrics):
-    st.subheader("Fraud Detection Insights")
+def evaluate_threshold_impact(
+    default_probs: np.ndarray,
+    y_true: np.ndarray,
+    loan_amounts: np.ndarray,
+    threshold: float,
+    review_cost: float,
+    recovery_rate_pct: float,
+) -> Dict[str, float]:
+    """Compute confusion counts and financial impact metrics at a given threshold."""
+    flagged = default_probs >= threshold
+    tp_mask = flagged & (y_true == 1)
+    fp_mask = flagged & (y_true == 0)
+
+    tp = int(tp_mask.sum())
+    fp = int(fp_mask.sum())
+    prevented_loss = float(loan_amounts[tp_mask].sum() * (recovery_rate_pct / 100.0))
+    total_review_cost = float((tp + fp) * review_cost)
+    net_savings = prevented_loss - total_review_cost
+
+    return {
+        "threshold": threshold,
+        "tp": tp,
+        "fp": fp,
+        "flagged": tp + fp,
+        "prevented_loss": prevented_loss,
+        "total_review_cost": total_review_cost,
+        "net_savings": net_savings,
+    }
+
+
+def render_fraud_simulator_tab(df: pd.DataFrame, model_bundle, metrics):
+    st.subheader("Default Risk & Underwriting Impact Simulator")
+
+    best_model_name = model_bundle["best_risk_model_name"]
+    best_model = model_bundle["risk_models"][best_model_name]
     iso_model = model_bundle["isolation_forest"]
 
-    iso_preds = np.where(iso_model.predict(df[FEATURE_COLUMNS]) == -1, 1, 0)
-    df_with_preds = df.assign(anomaly_flag=iso_preds)
+    default_probs = best_model.predict_proba(df[ALL_FEATURES])[:, 1]
+    iso_preds = np.where(iso_model.predict(df[ALL_FEATURES]) == -1, 1, 0)
+    df_with_preds = df.assign(
+        anomaly_flag=iso_preds,
+        predicted_default_prob=np.round(default_probs, 4),
+    )
 
-    st.markdown("#### Fraud Detection Performance")
+    st.markdown("### Business Impact & Threshold Simulator")
+    st.caption(
+        "Simulate the financial trade-off between credit losses prevented and manual underwriting "
+        "review costs across operating probability thresholds "
+        "(`Prevented Loss = TP Loan Principal × Recovery Rate`; "
+        "`Net Savings = Prevented Loss − Total Review Cost`)."
+    )
+
+    sim_col1, sim_col2, sim_col3 = st.columns([2, 1, 1])
+    threshold = sim_col1.slider(
+        "Default Probability Threshold",
+        min_value=0.30,
+        max_value=0.95,
+        value=0.75,
+        step=0.01,
+    )
+    review_cost = sim_col2.number_input(
+        "Avg. Manual Review Cost per Flagged Loan ($)",
+        min_value=0.0,
+        max_value=25_000.0,
+        value=500.0,
+        step=50.0,
+    )
+    recovery_rate = sim_col3.number_input(
+        "Loss Recovery / Prevention Rate (%)",
+        min_value=0.0,
+        max_value=100.0,
+        value=70.0,
+        step=5.0,
+    )
+
+    y_true = df[TARGET_COLUMN].to_numpy()
+    loan_amounts = df["loan_amnt"].to_numpy()
+    current_impact = evaluate_threshold_impact(
+        default_probs, y_true, loan_amounts, threshold, review_cost, recovery_rate
+    )
+
+    kpi_cols = st.columns(5)
+    kpi_cols[0].metric(
+        "Defaults Caught (TP)",
+        f"{current_impact['tp']:,}",
+        delta=f"of {int(y_true.sum()):,} actual",
+    )
+    kpi_cols[1].metric(
+        "False Alarms (FP)",
+        f"{current_impact['fp']:,}",
+        delta=f"{current_impact['flagged']:,} total flagged",
+        delta_color="off",
+    )
+    kpi_cols[2].metric(
+        "Credit Loss Prevented",
+        format_usd_compact(current_impact["prevented_loss"]),
+    )
+    kpi_cols[3].metric(
+        "Manual Review Cost",
+        format_usd_compact(current_impact["total_review_cost"]),
+    )
+    kpi_cols[4].metric(
+        "Net Financial Savings",
+        format_usd_compact(current_impact["net_savings"]),
+    )
+
+    threshold_grid = np.round(np.arange(0.30, 0.951, 0.025), 3)
+    curve_rows = [
+        evaluate_threshold_impact(
+            default_probs, y_true, loan_amounts, float(t), review_cost, recovery_rate
+        )
+        for t in threshold_grid
+    ]
+    curve_df = pd.DataFrame(curve_rows)
+    opt_row = curve_df.loc[curve_df["net_savings"].idxmax()]
+
+    savings_fig = go.Figure()
+    savings_fig.add_trace(
+        go.Scatter(
+            x=curve_df["threshold"],
+            y=curve_df["net_savings"],
+            mode="lines+markers",
+            name="Net Financial Savings ($)",
+            line=dict(color="#27ae60", width=3),
+            customdata=np.stack(
+                [
+                    curve_df["tp"],
+                    curve_df["fp"],
+                    curve_df["prevented_loss"],
+                    curve_df["total_review_cost"],
+                ],
+                axis=-1,
+            ),
+            hovertemplate=(
+                "Threshold: %{x:.2f}<br>"
+                "Net Savings: $%{y:,.0f}<br>"
+                "Defaults Caught (TP): %{customdata[0]:,}<br>"
+                "False Alarms (FP): %{customdata[1]:,}<br>"
+                "Loss Prevented: $%{customdata[2]:,.0f}<br>"
+                "Review Cost: $%{customdata[3]:,.0f}<extra></extra>"
+            ),
+        )
+    )
+    savings_fig.add_vline(
+        x=threshold,
+        line_dash="dash",
+        line_color="#2980b9",
+        annotation_text=f"Selected: {threshold:.2f}",
+        annotation_position="top right",
+    )
+    savings_fig.add_vline(
+        x=float(opt_row["threshold"]),
+        line_dash="dot",
+        line_color="#e67e22",
+        annotation_text=f"Optimal: {opt_row['threshold']:.2f} ({format_usd_compact(opt_row['net_savings'])})",
+        annotation_position="bottom right",
+    )
+    savings_fig.update_layout(
+        title="Net Financial Savings ($) Across Operating Thresholds",
+        xaxis_title="Default Probability Threshold",
+        yaxis_title="Net Financial Savings ($)",
+        hovermode="x unified",
+    )
+    st.plotly_chart(savings_fig, use_container_width=True)
+
+    st.markdown("#### Isolation Forest Anomaly Benchmarks")
     if metrics and "isolation_forest" in metrics:
-        st.json(metrics["isolation_forest"])
+        iso_m = metrics["isolation_forest"]
+        m_cols = st.columns(5)
+        m_cols[0].metric("Accuracy", f"{iso_m.get('accuracy', 0):.3f}")
+        m_cols[1].metric("Precision", f"{iso_m.get('precision', 0):.3f}")
+        m_cols[2].metric("Recall", f"{iso_m.get('recall', 0):.3f}")
+        m_cols[3].metric("F1 Macro", f"{iso_m.get('f1_macro', 0):.3f}")
+        m_cols[4].metric("ROC-AUC", f"{iso_m.get('roc_auc', 0):.3f}")
+        with st.expander("View Detailed Isolation Forest Classification Report"):
+            st.code(str(iso_m.get("classification_report", "")))
 
     heatmap = px.density_heatmap(
         df_with_preds,
-        x="transactions_per_month",
-        y="avg_transaction_amount",
+        x="loan_amnt",
+        y="loan_int_rate",
         z="anomaly_flag",
         nbinsx=25,
         nbinsy=25,
         color_continuous_scale="Viridis",
-        title="Anomaly Density",
+        title="Anomaly Density (Loan Amount vs Interest Rate)",
     )
     st.plotly_chart(heatmap, use_container_width=True)
 
-    st.markdown("#### Fraudulent Customers")
-    fraud_cases = df_with_preds[df_with_preds["anomaly_flag"] == 1]
-    st.dataframe(fraud_cases.head(20), use_container_width=True)
+    st.markdown(f"#### Flagged High-Risk Loans (Probability ≥ {threshold:.2f})")
+    flagged_loans = df_with_preds[
+        df_with_preds["predicted_default_prob"] >= threshold
+    ].sort_values("predicted_default_prob", ascending=False)
+    st.dataframe(flagged_loans.head(50), use_container_width=True, hide_index=True)
 
-    csv_buffer = fraud_cases.to_csv(index=False).encode("utf-8")
+    csv_buffer = flagged_loans.to_csv(index=False).encode("utf-8")
     st.download_button(
-        "Download Fraud Cases (CSV)",
+        "Download Flagged Loans (CSV)",
         data=csv_buffer,
-        file_name="suspected_fraud_cases.csv",
+        file_name="flagged_high_risk_loans.csv",
         mime="text/csv",
-        disabled=fraud_cases.empty,
+        disabled=flagged_loans.empty,
     )
 
 
-def render_simulation_tab(model_bundle):
-    st.subheader("Real-Time Risk Simulation")
+def render_simulation_tab(df: pd.DataFrame, model_bundle):
+    st.subheader("Real-Time Loan Underwriting Simulation")
     best_model_name = model_bundle["best_risk_model_name"]
     best_model = model_bundle["risk_models"][best_model_name]
 
     if "simulation_log" not in st.session_state:
         st.session_state.simulation_log = []
 
-    if st.button("Generate Next Transaction"):
-        simulated = {
-            "age": int(np.random.randint(21, 70)),
-            "income": float(np.clip(np.random.normal(45000, 12000), 12000, 200000)),
-            "transactions_per_month": int(max(1, np.random.poisson(18))),
-            "avg_transaction_amount": float(np.clip(np.random.normal(2500, 800), 100, 50000)),
-            "credit_score": int(np.clip(np.random.normal(680, 70), 300, 850)),
-            "late_payments": int(np.clip(np.random.poisson(2), 0, 20)),
-        }
-        result = make_prediction(best_model, simulated)
+    if st.button("Simulate Next Loan Application"):
+        sampled = df[ALL_FEATURES].sample(1).iloc[0].to_dict()
+        # Apply minor realistic jitter to numeric fields so every simulated applicant is unique
+        sampled["person_income"] = float(
+            np.round(np.clip(sampled["person_income"] * np.random.uniform(0.9, 1.1), 5000, 500_000), 0)
+        )
+        sampled["loan_amnt"] = int(
+            np.clip(sampled["loan_amnt"] * np.random.uniform(0.85, 1.15), 500, 35_000)
+        )
+        sampled["loan_percent_income"] = round(
+            sampled["loan_amnt"] / max(sampled["person_income"], 1.0), 2
+        )
+        result = make_prediction(best_model, sampled)
         st.session_state.simulation_log.insert(
             0,
             {
-                **simulated,
-                "predicted_risk": result["prediction"],
-                "prob_high": result["probabilities"].get("High", 0.0),
+                **sampled,
+                "predicted_risk_band": result["risk_band"],
+                "prob_default": result["default_prob"],
             },
         )
 
     if st.session_state.simulation_log:
-        st.markdown("#### Live Stream of Simulated Customers")
+        st.markdown("#### Live Stream of Simulated Loan Applications")
         sim_df = pd.DataFrame(st.session_state.simulation_log)
-        st.dataframe(sim_df.head(20), use_container_width=True)
+        st.dataframe(sim_df.head(20), use_container_width=True, hide_index=True)
 
         fig = px.line(
             sim_df.head(20),
-            y="prob_high",
+            y="prob_default",
             markers=True,
-            title="High-Risk Probability over Recent Simulations",
+            title="Default Probability Across Recent Simulated Applications",
         )
         fig.update_layout(yaxis=dict(tickformat=".0%"), xaxis_title="Simulation #")
         st.plotly_chart(fig, use_container_width=True)
     else:
-        st.info("Click the button to start streaming simulated customers.")
+        st.info("Click the button to start streaming simulated loan applications.")
 
 
 def main():
-    st.title("🛡️ Customer Risk Score & Fraud Detection Dashboard")
-    st.caption("Monitor credit risk tiers and detect fraud using machine learning models (Logistic Regression, Decision Tree, Isolation Forest).")
+    st.title("🛡️ Credit Risk & Default Decision Analytics Dashboard")
+    st.caption(
+        "Consulting-grade Credit Analytics powered by the Kaggle Credit Risk Dataset "
+        "(`laotse/credit-risk-dataset`), In-Memory SQLite cohort analytics, ML default scoring "
+        "(Logistic Regression, Decision Tree, Isolation Forest), SHAP explainability, "
+        "and financial impact simulation."
+    )
 
-    uploaded_file = st.sidebar.file_uploader("Upload customer transactions CSV", type=["csv"])
+    uploaded_file = st.sidebar.file_uploader("Upload loan applications CSV", type=["csv"])
     df = prepare_dataset(uploaded_file)
+    filtered_df = apply_sidebar_filters(df)
+
     model_bundle = load_model_bundle()
     metrics = load_metrics()
 
-    tabs = st.tabs(["Overview", "EDA Dashboard", "Risk Prediction", "Fraud Detection", "Simulation"])
+    tabs = st.tabs(
+        [
+            "Overview",
+            "SQL Analytics",
+            "EDA Dashboard",
+            "Risk Prediction",
+            "Default & Impact Simulator",
+            "Simulation",
+        ]
+    )
     with tabs[0]:
-        render_overview_tab(df, metrics)
+        render_overview_tab(filtered_df, metrics)
     with tabs[1]:
-        render_eda_tab(df)
+        render_sql_analytics_tab(filtered_df)
     with tabs[2]:
-        render_prediction_tab(df, model_bundle)
+        render_eda_tab(filtered_df)
     with tabs[3]:
-        render_fraud_tab(df, model_bundle, metrics)
+        render_prediction_tab(df, model_bundle)
     with tabs[4]:
-        render_simulation_tab(model_bundle)
+        render_fraud_simulator_tab(df, model_bundle, metrics)
+    with tabs[5]:
+        render_simulation_tab(df, model_bundle)
 
     st.sidebar.markdown("---")
-    st.sidebar.subheader("Download Combined Risk Report")
-    report_df = df[["customer_id", "risk_level", "fraud_flag"] + FEATURE_COLUMNS]
-    csv_buffer = report_df.to_csv(index=False).encode("utf-8")
+    st.sidebar.subheader("Download Portfolio Snapshot")
+    csv_buffer = filtered_df.to_csv(index=False).encode("utf-8")
     st.sidebar.download_button(
-        "Download Portfolio Snapshot (CSV)",
+        "Download Filtered Loans (CSV)",
         data=csv_buffer,
-        file_name="portfolio_risk_report.csv",
+        file_name="credit_risk_portfolio_snapshot.csv",
         mime="text/csv",
+        disabled=filtered_df.empty,
     )
 
 
