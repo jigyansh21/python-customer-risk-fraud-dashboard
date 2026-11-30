@@ -26,6 +26,7 @@ from data_utils import (
     TARGET_COLUMN,
     build_data_quality_audit,
     clean_credit_data,
+    coerce_schema,
 )
 from sql_analytics import run_analytics_queries
 
@@ -93,6 +94,21 @@ def load_model_bundle():
 
 
 @st.cache_data(show_spinner=False)
+def cached_sql(df: pd.DataFrame) -> Dict[str, Dict[str, object]]:
+    """Every widget click reruns all tabs; skip re-loading SQLite unless the cohort changed."""
+    return run_analytics_queries(df)
+
+
+@st.cache_data(show_spinner=False)
+def score_portfolio(df: pd.DataFrame, _model_bundle) -> tuple[np.ndarray, np.ndarray]:
+    """Default probabilities (best model) and 0/1 Isolation Forest anomaly flags for `df`."""
+    best_model = _model_bundle["risk_models"][_model_bundle["best_risk_model_name"]]
+    default_probs = best_model.predict_proba(df[ALL_FEATURES])[:, 1]
+    iso_flags = np.where(_model_bundle["isolation_forest"].predict(df[ALL_FEATURES]) == -1, 1, 0)
+    return default_probs, iso_flags
+
+
+@st.cache_data(show_spinner=False)
 def load_metrics() -> Dict[str, Dict[str, object]]:
     if METRICS_PATH.exists():
         return json.loads(METRICS_PATH.read_text(encoding="utf-8"))
@@ -100,30 +116,36 @@ def load_metrics() -> Dict[str, Dict[str, object]]:
 
 
 def prepare_dataset_with_audit(uploaded_file) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Return (cleaned, audit) for a valid upload, else the bundled dataset (never empty)."""
     if uploaded_file is None:
         st.sidebar.info("Using Kaggle Credit Risk Dataset (`laotse/credit-risk-dataset`).")
-        raw_df = load_raw_sample_data()
-        return load_sample_data(), build_data_quality_audit(raw_df)
-    try:
-        raw_df = pd.read_csv(uploaded_file)
-        missing = [col for col in REQUIRED_COLUMNS if col not in raw_df.columns]
-        if missing:
-            st.warning(
-                "Uploaded file is missing required loan schema columns. "
-                f"Falling back to bundled Kaggle dataset. Missing: {', '.join(missing)}"
-            )
-            fallback_raw = load_raw_sample_data()
-            return load_sample_data(), build_data_quality_audit(fallback_raw)
-        return clean_credit_data(raw_df), build_data_quality_audit(raw_df)
-    except Exception as exc:  # pragma: no cover - user input validation
-        st.error(f"Unable to read uploaded file: {exc}")
-        fallback_raw = load_raw_sample_data()
-        return load_sample_data(), build_data_quality_audit(fallback_raw)
-
-
-def prepare_dataset(uploaded_file) -> pd.DataFrame:
-    cleaned_df, _ = prepare_dataset_with_audit(uploaded_file)
-    return cleaned_df
+    else:
+        try:
+            raw_df = pd.read_csv(uploaded_file)
+            missing = [col for col in REQUIRED_COLUMNS if col not in raw_df.columns]
+            if missing:
+                st.warning(
+                    "Uploaded file is missing required loan schema columns. "
+                    f"Falling back to bundled Kaggle dataset. Missing: {', '.join(missing)}"
+                )
+            else:
+                coerced_df = coerce_schema(raw_df)
+                dropped = len(raw_df) - len(coerced_df)
+                if dropped:
+                    st.warning(
+                        f"Dropped {dropped:,} uploaded rows with non-numeric values in numeric "
+                        "columns or a `loan_status` other than 0/1."
+                    )
+                cleaned_df = clean_credit_data(coerced_df)
+                if not cleaned_df.empty:
+                    return cleaned_df, build_data_quality_audit(coerced_df)
+                st.warning(
+                    "Uploaded file has no valid loan rows after validation. "
+                    "Falling back to bundled Kaggle dataset."
+                )
+        except Exception as exc:  # pragma: no cover - user input validation
+            st.error(f"Unable to read uploaded file: {exc}")
+    return load_sample_data(), build_data_quality_audit(load_raw_sample_data())
 
 
 def apply_sidebar_filters(df: pd.DataFrame) -> pd.DataFrame:
@@ -302,7 +324,7 @@ def render_sql_analytics_tab(df: pd.DataFrame):
         st.warning("No records match the current sidebar filters. Adjust filters to run SQL analytics.")
         return
 
-    sql_results = run_analytics_queries(df)
+    sql_results = cached_sql(df)
 
     # 1. Income & Home Ownership Risk Cohort Analysis
     st.markdown("### 1. Income & Home Ownership Cohort Risk Analysis")
@@ -383,27 +405,31 @@ def render_sql_analytics_tab(df: pd.DataFrame):
     if not grade_df.empty:
         valid_steps = grade_df.dropna(subset=["grade_step_default_rate_pp"])
         if not valid_steps.empty:
-            cliff = valid_steps.sort_values("grade_step_default_rate_pp", ascending=False).iloc[0]
+            focus = valid_steps.sort_values("grade_step_default_rate_pp", ascending=False).iloc[0]
             cliff_text = (
-                f"The steepest risk inflection occurs at **Grade {cliff['loan_grade']}** "
-                f"(**+{cliff['grade_step_default_rate_pp']:.2f} pp** step jump to **{cliff['default_rate_pct']:.2f}%** default rate, "
-                f"`n={int(cliff['total_loans']):,}`)"
+                f"The steepest risk inflection occurs at **Grade {focus['loan_grade']}** "
+                f"(**+{focus['grade_step_default_rate_pp']:.2f} pp** step jump to **{focus['default_rate_pct']:.2f}%** default rate, "
+                f"`n={int(focus['total_loans']):,}`)"
             )
         else:
-            top_g = grade_df.sort_values("default_rate_pct", ascending=False).iloc[0]
+            focus = grade_df.sort_values("default_rate_pct", ascending=False).iloc[0]
             cliff_text = (
-                f"**Grade {top_g['loan_grade']}** records a **{top_g['default_rate_pct']:.2f}%** default rate "
-                f"(`n={int(top_g['total_loans']):,}`)"
+                f"**Grade {focus['loan_grade']}** records a **{focus['default_rate_pct']:.2f}%** default rate "
+                f"(`n={int(focus['total_loans']):,}`)"
             )
         st.info(
-            f"**Business Insight:** {cliff_text}, representing **${grade_df.sort_values('default_exposure_millions', ascending=False).iloc[0]['default_exposure_millions']:.2f}M** peak defaulted principal.\n\n"
-            "**Recommendation:** Trigger automated underwriting escalation and risk-based repricing starting at Grade D and above."
+            f"**Business Insight:** {cliff_text}, carrying **${focus['default_exposure_millions']:.2f}M** of defaulted principal.\n\n"
+            f"**Recommendation:** Trigger automated underwriting escalation and risk-based repricing starting at Grade {focus['loan_grade']} and above."
         )
     with st.expander("View SQL Query — Loan Grade Risk Progression"):
         st.code(grade_res["sql"], language="sql")
 
-    # 3. Top 15 Highest-Exposure Defaulted Loans by Intent (DENSE_RANK)
-    st.markdown("### 3. Top 15 Highest-Exposure Defaulted Loans by Intent (`DENSE_RANK`)")
+    # 3. Top-ranked defaulted loans per intent (DENSE_RANK), first 15 rows
+    st.markdown("### 3. Top-Ranked Defaulted Loans per Intent (`DENSE_RANK`, First 15)")
+    st.caption(
+        "Loans are ranked by principal within each `loan_intent`; the list shows rank 1 of every "
+        "intent first, then rank 2, and so on — not the 15 largest defaults overall."
+    )
     top_res = sql_results["top_default_loans"]
     top_df = top_res["data"]
     st.dataframe(top_df, use_container_width=True, hide_index=True)
@@ -428,7 +454,7 @@ def render_sql_analytics_tab(df: pd.DataFrame):
                 "loan_int_rate",
                 "loan_to_income_pct",
             ],
-            title="Top 15 Defaulted Loans Ranked Within Intent (DENSE_RANK)",
+            title="Top-Ranked Defaulted Loans per Intent (DENSE_RANK, First 15)",
             labels={
                 "loan_amnt": "Loan Principal ($)",
                 "loan_label": "Loan (Intent Rank)",
@@ -440,12 +466,12 @@ def render_sql_analytics_tab(df: pd.DataFrame):
         avg_dti_top = top_df["loan_to_income_pct"].mean()
         st.info(
             f"**Business Insight:** Among all defaulted accounts (`n={total_def_n:,}`, **{df[TARGET_COLUMN].mean() * 100:.2f}%** cohort default rate), "
-            f"the top 15 defaulted loans reach **${max_amnt:,.0f}** principal with an average loan-to-income ratio of **{avg_dti_top:.1f}%**.\n\n"
+            f"the top-ranked defaulted loans per intent reach **${max_amnt:,.0f}** principal with an average loan-to-income ratio of **{avg_dti_top:.1f}%**.\n\n"
             "**Recommendation:** Mandate secondary credit-committee sign-off whenever requested principal exceeds **$25,000** and DTI exceeds **30%**."
         )
     else:
         st.info("No defaulted loans found in the current filter selection.")
-    with st.expander("View SQL Query — Top 15 Defaulted Loans"):
+    with st.expander("View SQL Query — Top-Ranked Defaulted Loans per Intent"):
         st.code(top_res["sql"], language="sql")
 
     # 4. Loan Intent & Affordability Risk Breakdown
@@ -573,7 +599,7 @@ def render_sql_analytics_tab(df: pd.DataFrame):
             f"**Business Insight:** Applicants in `{hi_risk_inc['income_bracket']}` (`n={int(hi_risk_inc['n_loans']):,}`) carry the highest default rate "
             f"(**{hi_risk_inc['default_rate_pct']:.2f}%**, avg DTI **{hi_risk_inc['avg_dti_pct']:.1f}%**), whereas `{hi_loss_inc['income_bracket']}` "
             f"(`n={int(hi_loss_inc['n_loans']):,}`, **{hi_loss_inc['default_rate_pct']:.2f}%** default) drives **${hi_loss_inc['default_exposure_millions']:.2f}M** in losses.\n\n"
-            "**Recommendation:** Pair strict DTI limits in `<35k` tiers with targeted credit-scoring overlays on high-volume `35k-75k` applications."
+            f"**Recommendation:** Pair strict DTI limits in the `{hi_risk_inc['income_bracket']}` tier with targeted credit-scoring overlays on the high-loss `{hi_loss_inc['income_bracket']}` tier."
         )
     with st.expander("View SQL Query — Income Bracket Default Analysis"):
         st.code(inc_res["sql"], language="sql")
@@ -639,7 +665,7 @@ def render_sql_analytics_tab(df: pd.DataFrame):
         st.info(
             f"**Business Insight:** `{top_cat['loan_category']}` (`n={int(top_cat['n_loans']):,}`) ranks #1 in defaulted principal at "
             f"**${top_cat['default_exposure_millions']:.2f}M** with an **{top_cat['default_rate_pct']:.2f}%** default rate.\n\n"
-            "**Recommendation:** Apply tighter underwriting caps on high-loss `Grade D` intents while auditing pricing adequacy on high-volume `Grade B` segments."
+            f"**Recommendation:** Apply tighter underwriting caps on `{top_cat['loan_category']}` and audit pricing adequacy on the other top-ranked segments above."
         )
     with st.expander("View SQL Query — Top 10 High-Exposure Loan Categories"):
         st.code(cat_res["sql"], language="sql")
@@ -756,45 +782,50 @@ def render_prediction_tab(df: pd.DataFrame, model_bundle):
     grade_options = [g for g in LOAN_GRADE_ORDER if g in df["loan_grade"].unique()]
     prior_options = sorted(df["cb_person_default_on_file"].dropna().unique().tolist())
 
+    def default_for(col: str, lo: float, hi: float) -> float:
+        """Median of `col` clamped into the widget range (uploads can have odd medians)."""
+        median = df[col].median()
+        return lo if pd.isna(median) else min(max(float(median), lo), hi)
+
     with st.form("credit_risk_prediction_form"):
         col1, col2, col3, col4 = st.columns(4)
         person_age = col1.number_input(
-            "Applicant Age", min_value=18, max_value=95, value=int(df["person_age"].median())
+            "Applicant Age", min_value=18, max_value=95, value=int(default_for("person_age", 18, 95))
         )
         person_income = col2.number_input(
             "Annual Income ($)",
             min_value=4000.0,
             max_value=1_000_000.0,
-            value=float(df["person_income"].median()),
+            value=default_for("person_income", 4000.0, 1_000_000.0),
             step=1000.0,
         )
         person_emp_length = col3.number_input(
             "Employment Length (Years)",
             min_value=0.0,
             max_value=50.0,
-            value=float(df["person_emp_length"].median()),
+            value=default_for("person_emp_length", 0.0, 50.0),
             step=1.0,
         )
         cb_person_cred_hist_length = col4.number_input(
             "Credit History Length (Years)",
             min_value=1,
             max_value=40,
-            value=int(df["cb_person_cred_hist_length"].median()),
+            value=int(default_for("cb_person_cred_hist_length", 1, 40)),
         )
 
         col5, col6, col7 = st.columns(3)
         loan_amnt = col5.number_input(
             "Loan Principal ($)",
             min_value=500,
-            max_value=50_000,
-            value=int(df["loan_amnt"].median()),
+            max_value=35_000,  # training data maximum
+            value=int(default_for("loan_amnt", 500, 35_000)),
             step=500,
         )
         loan_int_rate = col6.number_input(
             "Interest Rate (%)",
             min_value=4.0,
-            max_value=30.0,
-            value=float(round(df["loan_int_rate"].median(), 2)),
+            max_value=24.0,  # training data maximum is 23.22%
+            value=round(default_for("loan_int_rate", 4.0, 24.0), 2),
             step=0.25,
         )
         loan_grade = col7.selectbox("Loan Grade", options=grade_options, index=1 if len(grade_options) > 1 else 0)
@@ -826,7 +857,7 @@ def render_prediction_tab(df: pd.DataFrame, model_bundle):
         risk_band = result["risk_band"]
 
         st.caption(f"Computed Debt-to-Income Ratio (`loan_percent_income`): **{loan_percent_income:.1%}**")
-        if default_prob >= 0.70:
+        if risk_band == "High":
             st.error(f"🚨 High Default Risk! Predicted default probability is {default_prob:.2%}.")
         elif risk_band == "Medium":
             st.warning(f"⚠️ Medium Default Risk — predicted default probability is {default_prob:.2%}.")
@@ -859,7 +890,11 @@ def render_prediction_tab(df: pd.DataFrame, model_bundle):
                         for name in preprocessor.get_feature_names_out()
                     ]
 
-                    explainer = shap.Explainer(classifier.predict_proba, background_matrix)
+                    if hasattr(classifier, "tree_"):
+                        # Exact and ~6 ms; the generic permutation explainer takes ~20 s here.
+                        explainer = shap.TreeExplainer(classifier, background_matrix)
+                    else:
+                        explainer = shap.Explainer(classifier.predict_proba, background_matrix)
                     shap_values = explainer(row_matrix)
                     default_shap = shap_values.values[0, :, 1]
                     contributions = (
@@ -924,15 +959,10 @@ def evaluate_threshold_impact(
     }
 
 
-def render_fraud_simulator_tab(df: pd.DataFrame, model_bundle, metrics):
+def render_impact_simulator_tab(df: pd.DataFrame, model_bundle, metrics):
     st.subheader("Default Risk & Underwriting Impact Simulator")
 
-    best_model_name = model_bundle["best_risk_model_name"]
-    best_model = model_bundle["risk_models"][best_model_name]
-    iso_model = model_bundle["isolation_forest"]
-
-    default_probs = best_model.predict_proba(df[ALL_FEATURES])[:, 1]
-    iso_preds = np.where(iso_model.predict(df[ALL_FEATURES]) == -1, 1, 0)
+    default_probs, iso_preds = score_portfolio(df, model_bundle)
     df_with_preds = df.assign(
         anomaly_flag=iso_preds,
         predicted_default_prob=np.round(default_probs, 4),
@@ -943,7 +973,9 @@ def render_fraud_simulator_tab(df: pd.DataFrame, model_bundle, metrics):
         "**Illustrative Scenario-Based Savings Disclaimer:** Dollar figures below represent "
         "illustrative scenario-based projections—not actual realized P&L. They assume (1) linear "
         "loss recovery (`TP Loan Principal × Recovery Rate`), (2) a fixed manual review cost per "
-        "flagged loan, and (3) a static historical applicant distribution without macroeconomic drift."
+        "flagged loan, and (3) a static historical applicant distribution without macroeconomic drift. "
+        "Loans are scored on the full dataset, including the rows the model was trained on, so "
+        "TP/FP counts and savings are optimistic upper bounds."
     )
 
     sim_col1, sim_col2, sim_col3 = st.columns([2, 1, 1])
@@ -1163,7 +1195,14 @@ def main():
     df, audit_df = prepare_dataset_with_audit(uploaded_file)
     filtered_df = apply_sidebar_filters(df)
 
-    model_bundle = load_model_bundle()
+    try:
+        model_bundle = load_model_bundle()
+    except Exception as exc:  # missing pickle or scikit-learn version mismatch
+        model_bundle = None
+        st.error(
+            f"Could not load the model bundle ({type(exc).__name__}: {exc}). Data tabs still work. "
+            "Install the pinned `requirements.txt` (scikit-learn 1.7.2) or run `python model_training.py`."
+        )
     metrics = load_metrics()
 
     tabs = st.tabs(
@@ -1182,12 +1221,17 @@ def main():
         render_sql_analytics_tab(filtered_df)
     with tabs[2]:
         render_eda_tab(filtered_df, audit_df)
-    with tabs[3]:
-        render_prediction_tab(df, model_bundle)
-    with tabs[4]:
-        render_fraud_simulator_tab(df, model_bundle, metrics)
-    with tabs[5]:
-        render_simulation_tab(df, model_bundle)
+    model_tabs = [
+        lambda: render_prediction_tab(df, model_bundle),
+        lambda: render_impact_simulator_tab(df, model_bundle, metrics),
+        lambda: render_simulation_tab(df, model_bundle),
+    ]
+    for tab, render in zip(tabs[3:], model_tabs):
+        with tab:
+            if model_bundle is None:
+                st.info("Model bundle unavailable. See the error above.")
+            else:
+                render()
 
     st.sidebar.markdown("---")
     st.sidebar.subheader("Download Portfolio Snapshot")

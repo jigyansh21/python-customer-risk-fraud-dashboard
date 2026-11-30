@@ -27,38 +27,42 @@ REQUIRED_COLUMNS = ALL_FEATURES + [TARGET_COLUMN]
 LOAN_GRADE_ORDER = ["A", "B", "C", "D", "E", "F", "G"]
 
 
+def coerce_schema(df: pd.DataFrame) -> pd.DataFrame:
+    """Coerce numeric columns of an untrusted upload and keep only rows with a 0/1 target."""
+    coerced = df.copy()
+    for col in NUMERIC_FEATURES + [TARGET_COLUMN]:
+        coerced[col] = pd.to_numeric(coerced[col], errors="coerce")
+    coerced = coerced[coerced[TARGET_COLUMN].isin([0, 1])].copy()
+    coerced[TARGET_COLUMN] = coerced[TARGET_COLUMN].astype(int)
+    return coerced.reset_index(drop=True)
+
+
+def _outlier_masks(df: pd.DataFrame) -> tuple[pd.Series, pd.Series]:
+    """Rows with impossible age (> 100 or missing) and employment length (> 60 years)."""
+    no_rows = pd.Series(False, index=df.index)
+    age_bad = ~(df["person_age"] <= 100) if "person_age" in df.columns else no_rows
+    emp_bad = df["person_emp_length"] > 60 if "person_emp_length" in df.columns else no_rows
+    return age_bad, emp_bad
+
+
 def clean_credit_data(df: pd.DataFrame) -> pd.DataFrame:
     """Remove impossible age/employment typos and exact duplicate loan records."""
-    cleaned = df.copy()
-    if "person_age" in cleaned.columns:
-        cleaned = cleaned[cleaned["person_age"] <= 100]
-    if "person_emp_length" in cleaned.columns:
-        cleaned = cleaned[
-            cleaned["person_emp_length"].isna() | (cleaned["person_emp_length"] <= 60)
-        ]
-    cleaned = cleaned.drop_duplicates().reset_index(drop=True)
-    return cleaned
+    age_bad, emp_bad = _outlier_masks(df)
+    return df[~(age_bad | emp_bad)].drop_duplicates().reset_index(drop=True)
 
 
 def build_data_quality_audit(raw_df: pd.DataFrame) -> pd.DataFrame:
     """Build a Before vs. After Data Cleaning Audit summary table."""
     raw_count = len(raw_df)
-    age_outliers = int((raw_df["person_age"] > 100).sum()) if "person_age" in raw_df.columns else 0
-    emp_outliers = (
-        int((raw_df["person_emp_length"] > 60).sum())
-        if "person_emp_length" in raw_df.columns
-        else 0
-    )
-    outlier_mask = pd.Series(False, index=raw_df.index)
-    if "person_age" in raw_df.columns:
-        outlier_mask |= raw_df["person_age"] > 100
-    if "person_emp_length" in raw_df.columns:
-        outlier_mask |= raw_df["person_emp_length"] > 60
+    age_bad, emp_bad = _outlier_masks(raw_df)
+    age_outliers = int(age_bad.sum())
+    emp_outliers = int(emp_bad.sum())
+    outlier_mask = age_bad | emp_bad
 
     outliers_removed = int(outlier_mask.sum())
     df_no_outliers = raw_df[~outlier_mask]
     duplicates_removed = int(df_no_outliers.duplicated().sum())
-    cleaned_df = df_no_outliers.drop_duplicates().reset_index(drop=True)
+    cleaned_df = clean_credit_data(raw_df)
 
     emp_na_raw = int(raw_df["person_emp_length"].isna().sum()) if "person_emp_length" in raw_df.columns else 0
     emp_na_clean = int(cleaned_df["person_emp_length"].isna().sum()) if "person_emp_length" in cleaned_df.columns else 0
