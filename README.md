@@ -149,8 +149,12 @@ At baseline scenario assumptions ($500 review cost, 70% loss recovery):
    python fetch_data.py
    python model_training.py
    ```
-3. **Launch the Streamlit application:**
+3. **(Optional) Run the self-check** (data audit, SQL, model loading, headless app run):
+   ```bash
+   python test_core.py
+   ```
+4. **Launch the Streamlit application:**
    ```bash
    streamlit run app.py
    ```
-4. Open [http://localhost:8501](http://localhost:8501) in your browser.
+5. Open [http://localhost:8501](http://localhost:8501) in your browser.
