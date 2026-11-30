@@ -60,8 +60,9 @@ python-customer-risk-fraud-dashboard-main/
 │   ├── credit_risk_model.pkl     # Persisted sklearn pipelines (LR, DT, Isolation Forest)
 │   └── model_metrics.json        # Accuracy, Precision, Recall, F1, ROC-AUC benchmarks
 ├── notebooks/
-│   └── risk_model_training.ipynb # Exploratory model development notebook
+│   └── risk_model_training.ipynb # Audit, EDA & holdout evaluation (imports project modules)
 ├── sample_upload.csv             # 50-row native schema CSV for upload testing
+├── test_core.py                  # Self-check: `python test_core.py` (data, SQL, model, app)
 ├── requirements.txt              # Pinned Python dependencies + kagglehub
 └── README.md
 ```
