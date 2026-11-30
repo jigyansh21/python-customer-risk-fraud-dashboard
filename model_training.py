@@ -5,7 +5,7 @@ on the Kaggle Credit Risk Dataset (laotse/credit-risk-dataset).
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Dict, List
 
@@ -54,18 +54,6 @@ class ModelMetrics:
     roc_auc: float
     confusion_matrix: List[List[int]]
     classification_report: str
-
-    def to_dict(self) -> Dict[str, object]:
-        return {
-            "accuracy": self.accuracy,
-            "precision": self.precision,
-            "recall": self.recall,
-            "f1_macro": self.f1_macro,
-            "f1_weighted": self.f1_weighted,
-            "roc_auc": self.roc_auc,
-            "confusion_matrix": self.confusion_matrix,
-            "classification_report": self.classification_report,
-        }
 
 
 def load_data() -> pd.DataFrame:
@@ -211,9 +199,9 @@ def train_models() -> Dict[str, object]:
     }
 
     metrics_payload = {
-        "logistic_regression": logistic_metrics.to_dict(),
-        "decision_tree": tree_metrics.to_dict(),
-        "isolation_forest": iso_metrics.to_dict(),
+        "logistic_regression": asdict(logistic_metrics),
+        "decision_tree": asdict(tree_metrics),
+        "isolation_forest": asdict(iso_metrics),
     }
 
     MODEL_PATH.parent.mkdir(parents=True, exist_ok=True)
