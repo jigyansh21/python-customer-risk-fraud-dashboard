@@ -94,6 +94,21 @@ def load_model_bundle():
 
 
 @st.cache_data(show_spinner=False)
+def cached_sql(df: pd.DataFrame) -> Dict[str, Dict[str, object]]:
+    """Every widget click reruns all tabs; skip re-loading SQLite unless the cohort changed."""
+    return run_analytics_queries(df)
+
+
+@st.cache_data(show_spinner=False)
+def score_portfolio(df: pd.DataFrame, _model_bundle) -> tuple[np.ndarray, np.ndarray]:
+    """Default probabilities (best model) and 0/1 Isolation Forest anomaly flags for `df`."""
+    best_model = _model_bundle["risk_models"][_model_bundle["best_risk_model_name"]]
+    default_probs = best_model.predict_proba(df[ALL_FEATURES])[:, 1]
+    iso_flags = np.where(_model_bundle["isolation_forest"].predict(df[ALL_FEATURES]) == -1, 1, 0)
+    return default_probs, iso_flags
+
+
+@st.cache_data(show_spinner=False)
 def load_metrics() -> Dict[str, Dict[str, object]]:
     if METRICS_PATH.exists():
         return json.loads(METRICS_PATH.read_text(encoding="utf-8"))
@@ -309,7 +324,7 @@ def render_sql_analytics_tab(df: pd.DataFrame):
         st.warning("No records match the current sidebar filters. Adjust filters to run SQL analytics.")
         return
 
-    sql_results = run_analytics_queries(df)
+    sql_results = cached_sql(df)
 
     # 1. Income & Home Ownership Risk Cohort Analysis
     st.markdown("### 1. Income & Home Ownership Cohort Risk Analysis")
@@ -875,7 +890,11 @@ def render_prediction_tab(df: pd.DataFrame, model_bundle):
                         for name in preprocessor.get_feature_names_out()
                     ]
 
-                    explainer = shap.Explainer(classifier.predict_proba, background_matrix)
+                    if hasattr(classifier, "tree_"):
+                        # Exact and ~6 ms; the generic permutation explainer takes ~20 s here.
+                        explainer = shap.TreeExplainer(classifier, background_matrix)
+                    else:
+                        explainer = shap.Explainer(classifier.predict_proba, background_matrix)
                     shap_values = explainer(row_matrix)
                     default_shap = shap_values.values[0, :, 1]
                     contributions = (
@@ -943,12 +962,7 @@ def evaluate_threshold_impact(
 def render_impact_simulator_tab(df: pd.DataFrame, model_bundle, metrics):
     st.subheader("Default Risk & Underwriting Impact Simulator")
 
-    best_model_name = model_bundle["best_risk_model_name"]
-    best_model = model_bundle["risk_models"][best_model_name]
-    iso_model = model_bundle["isolation_forest"]
-
-    default_probs = best_model.predict_proba(df[ALL_FEATURES])[:, 1]
-    iso_preds = np.where(iso_model.predict(df[ALL_FEATURES]) == -1, 1, 0)
+    default_probs, iso_preds = score_portfolio(df, model_bundle)
     df_with_preds = df.assign(
         anomaly_flag=iso_preds,
         predicted_default_prob=np.round(default_probs, 4),
