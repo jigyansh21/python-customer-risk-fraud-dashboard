@@ -26,6 +26,7 @@ from data_utils import (
     TARGET_COLUMN,
     build_data_quality_audit,
     clean_credit_data,
+    coerce_schema,
 )
 from sql_analytics import run_analytics_queries
 
@@ -100,30 +101,36 @@ def load_metrics() -> Dict[str, Dict[str, object]]:
 
 
 def prepare_dataset_with_audit(uploaded_file) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Return (cleaned, audit) for a valid upload, else the bundled dataset (never empty)."""
     if uploaded_file is None:
         st.sidebar.info("Using Kaggle Credit Risk Dataset (`laotse/credit-risk-dataset`).")
-        raw_df = load_raw_sample_data()
-        return load_sample_data(), build_data_quality_audit(raw_df)
-    try:
-        raw_df = pd.read_csv(uploaded_file)
-        missing = [col for col in REQUIRED_COLUMNS if col not in raw_df.columns]
-        if missing:
-            st.warning(
-                "Uploaded file is missing required loan schema columns. "
-                f"Falling back to bundled Kaggle dataset. Missing: {', '.join(missing)}"
-            )
-            fallback_raw = load_raw_sample_data()
-            return load_sample_data(), build_data_quality_audit(fallback_raw)
-        return clean_credit_data(raw_df), build_data_quality_audit(raw_df)
-    except Exception as exc:  # pragma: no cover - user input validation
-        st.error(f"Unable to read uploaded file: {exc}")
-        fallback_raw = load_raw_sample_data()
-        return load_sample_data(), build_data_quality_audit(fallback_raw)
-
-
-def prepare_dataset(uploaded_file) -> pd.DataFrame:
-    cleaned_df, _ = prepare_dataset_with_audit(uploaded_file)
-    return cleaned_df
+    else:
+        try:
+            raw_df = pd.read_csv(uploaded_file)
+            missing = [col for col in REQUIRED_COLUMNS if col not in raw_df.columns]
+            if missing:
+                st.warning(
+                    "Uploaded file is missing required loan schema columns. "
+                    f"Falling back to bundled Kaggle dataset. Missing: {', '.join(missing)}"
+                )
+            else:
+                coerced_df = coerce_schema(raw_df)
+                dropped = len(raw_df) - len(coerced_df)
+                if dropped:
+                    st.warning(
+                        f"Dropped {dropped:,} uploaded rows with non-numeric values in numeric "
+                        "columns or a `loan_status` other than 0/1."
+                    )
+                cleaned_df = clean_credit_data(coerced_df)
+                if not cleaned_df.empty:
+                    return cleaned_df, build_data_quality_audit(coerced_df)
+                st.warning(
+                    "Uploaded file has no valid loan rows after validation. "
+                    "Falling back to bundled Kaggle dataset."
+                )
+        except Exception as exc:  # pragma: no cover - user input validation
+            st.error(f"Unable to read uploaded file: {exc}")
+    return load_sample_data(), build_data_quality_audit(load_raw_sample_data())
 
 
 def apply_sidebar_filters(df: pd.DataFrame) -> pd.DataFrame:
@@ -756,45 +763,50 @@ def render_prediction_tab(df: pd.DataFrame, model_bundle):
     grade_options = [g for g in LOAN_GRADE_ORDER if g in df["loan_grade"].unique()]
     prior_options = sorted(df["cb_person_default_on_file"].dropna().unique().tolist())
 
+    def default_for(col: str, lo: float, hi: float) -> float:
+        """Median of `col` clamped into the widget range (uploads can have odd medians)."""
+        median = df[col].median()
+        return lo if pd.isna(median) else min(max(float(median), lo), hi)
+
     with st.form("credit_risk_prediction_form"):
         col1, col2, col3, col4 = st.columns(4)
         person_age = col1.number_input(
-            "Applicant Age", min_value=18, max_value=95, value=int(df["person_age"].median())
+            "Applicant Age", min_value=18, max_value=95, value=int(default_for("person_age", 18, 95))
         )
         person_income = col2.number_input(
             "Annual Income ($)",
             min_value=4000.0,
             max_value=1_000_000.0,
-            value=float(df["person_income"].median()),
+            value=default_for("person_income", 4000.0, 1_000_000.0),
             step=1000.0,
         )
         person_emp_length = col3.number_input(
             "Employment Length (Years)",
             min_value=0.0,
             max_value=50.0,
-            value=float(df["person_emp_length"].median()),
+            value=default_for("person_emp_length", 0.0, 50.0),
             step=1.0,
         )
         cb_person_cred_hist_length = col4.number_input(
             "Credit History Length (Years)",
             min_value=1,
             max_value=40,
-            value=int(df["cb_person_cred_hist_length"].median()),
+            value=int(default_for("cb_person_cred_hist_length", 1, 40)),
         )
 
         col5, col6, col7 = st.columns(3)
         loan_amnt = col5.number_input(
             "Loan Principal ($)",
             min_value=500,
-            max_value=50_000,
-            value=int(df["loan_amnt"].median()),
+            max_value=35_000,  # training data maximum
+            value=int(default_for("loan_amnt", 500, 35_000)),
             step=500,
         )
         loan_int_rate = col6.number_input(
             "Interest Rate (%)",
             min_value=4.0,
-            max_value=30.0,
-            value=float(round(df["loan_int_rate"].median(), 2)),
+            max_value=24.0,  # training data maximum is 23.22%
+            value=round(default_for("loan_int_rate", 4.0, 24.0), 2),
             step=0.25,
         )
         loan_grade = col7.selectbox("Loan Grade", options=grade_options, index=1 if len(grade_options) > 1 else 0)
