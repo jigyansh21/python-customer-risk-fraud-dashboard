@@ -4,6 +4,10 @@
 
 A consulting-grade **Decision Analytics** portfolio project built natively on the **Kaggle Credit Risk Dataset (`laotse/credit-risk-dataset`)** to quantify loan portfolio exposure, isolate high-risk borrower cohorts via SQL analytics, score default probabilities with explainable machine learning, and optimize manual underwriting thresholds using an **Illustrative Scenario-Based Savings** framework.
 
+## Demo Walkthrough
+
+https://github.com/user-attachments/assets/246b2a0a-3a3a-4b16-ae4a-c0862f33e33e
+
 ---
 
 ## 1. Business Problem
