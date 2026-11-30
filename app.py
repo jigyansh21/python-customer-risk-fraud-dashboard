@@ -390,27 +390,31 @@ def render_sql_analytics_tab(df: pd.DataFrame):
     if not grade_df.empty:
         valid_steps = grade_df.dropna(subset=["grade_step_default_rate_pp"])
         if not valid_steps.empty:
-            cliff = valid_steps.sort_values("grade_step_default_rate_pp", ascending=False).iloc[0]
+            focus = valid_steps.sort_values("grade_step_default_rate_pp", ascending=False).iloc[0]
             cliff_text = (
-                f"The steepest risk inflection occurs at **Grade {cliff['loan_grade']}** "
-                f"(**+{cliff['grade_step_default_rate_pp']:.2f} pp** step jump to **{cliff['default_rate_pct']:.2f}%** default rate, "
-                f"`n={int(cliff['total_loans']):,}`)"
+                f"The steepest risk inflection occurs at **Grade {focus['loan_grade']}** "
+                f"(**+{focus['grade_step_default_rate_pp']:.2f} pp** step jump to **{focus['default_rate_pct']:.2f}%** default rate, "
+                f"`n={int(focus['total_loans']):,}`)"
             )
         else:
-            top_g = grade_df.sort_values("default_rate_pct", ascending=False).iloc[0]
+            focus = grade_df.sort_values("default_rate_pct", ascending=False).iloc[0]
             cliff_text = (
-                f"**Grade {top_g['loan_grade']}** records a **{top_g['default_rate_pct']:.2f}%** default rate "
-                f"(`n={int(top_g['total_loans']):,}`)"
+                f"**Grade {focus['loan_grade']}** records a **{focus['default_rate_pct']:.2f}%** default rate "
+                f"(`n={int(focus['total_loans']):,}`)"
             )
         st.info(
-            f"**Business Insight:** {cliff_text}, representing **${grade_df.sort_values('default_exposure_millions', ascending=False).iloc[0]['default_exposure_millions']:.2f}M** peak defaulted principal.\n\n"
-            "**Recommendation:** Trigger automated underwriting escalation and risk-based repricing starting at Grade D and above."
+            f"**Business Insight:** {cliff_text}, carrying **${focus['default_exposure_millions']:.2f}M** of defaulted principal.\n\n"
+            f"**Recommendation:** Trigger automated underwriting escalation and risk-based repricing starting at Grade {focus['loan_grade']} and above."
         )
     with st.expander("View SQL Query — Loan Grade Risk Progression"):
         st.code(grade_res["sql"], language="sql")
 
-    # 3. Top 15 Highest-Exposure Defaulted Loans by Intent (DENSE_RANK)
-    st.markdown("### 3. Top 15 Highest-Exposure Defaulted Loans by Intent (`DENSE_RANK`)")
+    # 3. Top-ranked defaulted loans per intent (DENSE_RANK), first 15 rows
+    st.markdown("### 3. Top-Ranked Defaulted Loans per Intent (`DENSE_RANK`, First 15)")
+    st.caption(
+        "Loans are ranked by principal within each `loan_intent`; the list shows rank 1 of every "
+        "intent first, then rank 2, and so on — not the 15 largest defaults overall."
+    )
     top_res = sql_results["top_default_loans"]
     top_df = top_res["data"]
     st.dataframe(top_df, use_container_width=True, hide_index=True)
@@ -435,7 +439,7 @@ def render_sql_analytics_tab(df: pd.DataFrame):
                 "loan_int_rate",
                 "loan_to_income_pct",
             ],
-            title="Top 15 Defaulted Loans Ranked Within Intent (DENSE_RANK)",
+            title="Top-Ranked Defaulted Loans per Intent (DENSE_RANK, First 15)",
             labels={
                 "loan_amnt": "Loan Principal ($)",
                 "loan_label": "Loan (Intent Rank)",
@@ -447,12 +451,12 @@ def render_sql_analytics_tab(df: pd.DataFrame):
         avg_dti_top = top_df["loan_to_income_pct"].mean()
         st.info(
             f"**Business Insight:** Among all defaulted accounts (`n={total_def_n:,}`, **{df[TARGET_COLUMN].mean() * 100:.2f}%** cohort default rate), "
-            f"the top 15 defaulted loans reach **${max_amnt:,.0f}** principal with an average loan-to-income ratio of **{avg_dti_top:.1f}%**.\n\n"
+            f"the top-ranked defaulted loans per intent reach **${max_amnt:,.0f}** principal with an average loan-to-income ratio of **{avg_dti_top:.1f}%**.\n\n"
             "**Recommendation:** Mandate secondary credit-committee sign-off whenever requested principal exceeds **$25,000** and DTI exceeds **30%**."
         )
     else:
         st.info("No defaulted loans found in the current filter selection.")
-    with st.expander("View SQL Query — Top 15 Defaulted Loans"):
+    with st.expander("View SQL Query — Top-Ranked Defaulted Loans per Intent"):
         st.code(top_res["sql"], language="sql")
 
     # 4. Loan Intent & Affordability Risk Breakdown
@@ -580,7 +584,7 @@ def render_sql_analytics_tab(df: pd.DataFrame):
             f"**Business Insight:** Applicants in `{hi_risk_inc['income_bracket']}` (`n={int(hi_risk_inc['n_loans']):,}`) carry the highest default rate "
             f"(**{hi_risk_inc['default_rate_pct']:.2f}%**, avg DTI **{hi_risk_inc['avg_dti_pct']:.1f}%**), whereas `{hi_loss_inc['income_bracket']}` "
             f"(`n={int(hi_loss_inc['n_loans']):,}`, **{hi_loss_inc['default_rate_pct']:.2f}%** default) drives **${hi_loss_inc['default_exposure_millions']:.2f}M** in losses.\n\n"
-            "**Recommendation:** Pair strict DTI limits in `<35k` tiers with targeted credit-scoring overlays on high-volume `35k-75k` applications."
+            f"**Recommendation:** Pair strict DTI limits in the `{hi_risk_inc['income_bracket']}` tier with targeted credit-scoring overlays on the high-loss `{hi_loss_inc['income_bracket']}` tier."
         )
     with st.expander("View SQL Query — Income Bracket Default Analysis"):
         st.code(inc_res["sql"], language="sql")
@@ -646,7 +650,7 @@ def render_sql_analytics_tab(df: pd.DataFrame):
         st.info(
             f"**Business Insight:** `{top_cat['loan_category']}` (`n={int(top_cat['n_loans']):,}`) ranks #1 in defaulted principal at "
             f"**${top_cat['default_exposure_millions']:.2f}M** with an **{top_cat['default_rate_pct']:.2f}%** default rate.\n\n"
-            "**Recommendation:** Apply tighter underwriting caps on high-loss `Grade D` intents while auditing pricing adequacy on high-volume `Grade B` segments."
+            f"**Recommendation:** Apply tighter underwriting caps on `{top_cat['loan_category']}` and audit pricing adequacy on the other top-ranked segments above."
         )
     with st.expander("View SQL Query — Top 10 High-Exposure Loan Categories"):
         st.code(cat_res["sql"], language="sql")
@@ -838,7 +842,7 @@ def render_prediction_tab(df: pd.DataFrame, model_bundle):
         risk_band = result["risk_band"]
 
         st.caption(f"Computed Debt-to-Income Ratio (`loan_percent_income`): **{loan_percent_income:.1%}**")
-        if default_prob >= 0.70:
+        if risk_band == "High":
             st.error(f"🚨 High Default Risk! Predicted default probability is {default_prob:.2%}.")
         elif risk_band == "Medium":
             st.warning(f"⚠️ Medium Default Risk — predicted default probability is {default_prob:.2%}.")
@@ -955,7 +959,9 @@ def render_impact_simulator_tab(df: pd.DataFrame, model_bundle, metrics):
         "**Illustrative Scenario-Based Savings Disclaimer:** Dollar figures below represent "
         "illustrative scenario-based projections—not actual realized P&L. They assume (1) linear "
         "loss recovery (`TP Loan Principal × Recovery Rate`), (2) a fixed manual review cost per "
-        "flagged loan, and (3) a static historical applicant distribution without macroeconomic drift."
+        "flagged loan, and (3) a static historical applicant distribution without macroeconomic drift. "
+        "Loans are scored on the full dataset, including the rows the model was trained on, so "
+        "TP/FP counts and savings are optimistic upper bounds."
     )
 
     sim_col1, sim_col2, sim_col3 = st.columns([2, 1, 1])

@@ -143,7 +143,8 @@ WITH intent_exposure AS (
             SUM(CASE WHEN loan_status = 1 THEN loan_amnt ELSE 0 END) / 1000000.0,
             2
         ) AS default_exposure_millions,
-        ROUND(AVG(CASE WHEN loan_status = 1 THEN loan_amnt END), 0) AS avg_default_loan_amnt
+        ROUND(AVG(CASE WHEN loan_status = 1 THEN loan_amnt END), 0) AS avg_default_loan_amnt,
+        SUM(CASE WHEN loan_status = 1 THEN loan_amnt ELSE 0 END) AS default_exposure_raw
     FROM loans
     GROUP BY loan_intent
 )
@@ -155,7 +156,7 @@ SELECT
     total_exposure_millions,
     default_exposure_millions,
     ROUND(
-        default_exposure_millions * 100.0 / NULLIF(SUM(default_exposure_millions) OVER (), 0),
+        default_exposure_raw * 100.0 / NULLIF(SUM(default_exposure_raw) OVER (), 0),
         2
     ) AS default_exposure_share_pct,
     avg_default_loan_amnt
@@ -211,7 +212,8 @@ WITH grade_summary AS (
         ROUND(
             SUM(CASE WHEN loan_status = 1 THEN loan_amnt ELSE 0 END) / 1000000.0,
             2
-        ) AS default_exposure_millions
+        ) AS default_exposure_millions,
+        SUM(CASE WHEN loan_status = 1 THEN loan_amnt ELSE 0 END) AS default_exposure_raw
     FROM loans
     GROUP BY loan_grade
 )
@@ -226,7 +228,7 @@ SELECT
     ) AS share_of_total_defaults_pct,
     default_exposure_millions,
     ROUND(
-        default_exposure_millions * 100.0 / NULLIF(SUM(default_exposure_millions) OVER (), 0),
+        default_exposure_raw * 100.0 / NULLIF(SUM(default_exposure_raw) OVER (), 0),
         2
     ) AS share_of_default_principal_pct
 FROM grade_summary
