@@ -936,7 +936,7 @@ def evaluate_threshold_impact(
     }
 
 
-def render_fraud_simulator_tab(df: pd.DataFrame, model_bundle, metrics):
+def render_impact_simulator_tab(df: pd.DataFrame, model_bundle, metrics):
     st.subheader("Default Risk & Underwriting Impact Simulator")
 
     best_model_name = model_bundle["best_risk_model_name"]
@@ -1175,7 +1175,14 @@ def main():
     df, audit_df = prepare_dataset_with_audit(uploaded_file)
     filtered_df = apply_sidebar_filters(df)
 
-    model_bundle = load_model_bundle()
+    try:
+        model_bundle = load_model_bundle()
+    except Exception as exc:  # missing pickle or scikit-learn version mismatch
+        model_bundle = None
+        st.error(
+            f"Could not load the model bundle ({type(exc).__name__}: {exc}). Data tabs still work. "
+            "Install the pinned `requirements.txt` (scikit-learn 1.7.2) or run `python model_training.py`."
+        )
     metrics = load_metrics()
 
     tabs = st.tabs(
@@ -1194,12 +1201,17 @@ def main():
         render_sql_analytics_tab(filtered_df)
     with tabs[2]:
         render_eda_tab(filtered_df, audit_df)
-    with tabs[3]:
-        render_prediction_tab(df, model_bundle)
-    with tabs[4]:
-        render_fraud_simulator_tab(df, model_bundle, metrics)
-    with tabs[5]:
-        render_simulation_tab(df, model_bundle)
+    model_tabs = [
+        lambda: render_prediction_tab(df, model_bundle),
+        lambda: render_impact_simulator_tab(df, model_bundle, metrics),
+        lambda: render_simulation_tab(df, model_bundle),
+    ]
+    for tab, render in zip(tabs[3:], model_tabs):
+        with tab:
+            if model_bundle is None:
+                st.info("Model bundle unavailable. See the error above.")
+            else:
+                render()
 
     st.sidebar.markdown("---")
     st.sidebar.subheader("Download Portfolio Snapshot")
