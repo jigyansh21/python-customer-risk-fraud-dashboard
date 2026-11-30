@@ -137,8 +137,10 @@ At baseline scenario assumptions ($500 review cost, 70% loss recovery):
 
 ## 7. Setup & Execution
 
-1. **Create and activate a Python 3.10+ environment**, then install dependencies:
+1. **Create and activate a Python 3.11–3.13 environment** (3.12 recommended), then install dependencies. Python 3.14 is not supported by the pinned `pandas`/`numpy`, and the committed model pickle requires the pinned `scikit-learn==1.7.2`:
    ```bash
+   py -3.12 -m venv .venv            # macOS/Linux: python3.12 -m venv .venv
+   .venv\Scripts\activate            # macOS/Linux: source .venv/bin/activate
    pip install -r requirements.txt
    ```
 2. **(Optional) Re-download the Kaggle dataset and retrain models:**
